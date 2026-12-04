@@ -6,6 +6,8 @@ import { writeKanaTable } from './scripts/build-kana-dict.mjs';
 import { writeJyutpingTable } from './scripts/build-jyutping-dict.mjs';
 import { darkCodeTheme } from './scripts/scope-css.mjs';
 
+import { DRIVE_SCOPES } from './src/lib/drive/config.js';
+
 // Clean dist first so stale files (e.g. dropped .ttf/.woff fonts) never linger.
 rmSync('dist', { recursive: true, force: true });
 mkdirSync('dist', { recursive: true });
@@ -13,8 +15,13 @@ mkdirSync('dist', { recursive: true });
 // Production builds (Chrome Web Store) minify; local dev builds stay readable.
 const PROD = process.argv.includes('--prod') || process.env.NODE_ENV === 'production';
 
-let creds = { clientId: '', clientSecret: '' };
+let creds = {};
 try { creds = JSON.parse(readFileSync('.drive-credentials.json', 'utf8')); } catch { /* contributors without creds: Drive sync simply stays unconfigured */ }
+if (creds.clientSecret) {
+  throw new Error('.drive-credentials.json must not contain clientSecret — remove it; OWL-Note never bundles OAuth client secrets');
+}
+const chromeClientId = String(creds.chromeClientId || '').trim();
+const webClientId = String(creds.webClientId || creds.clientId || '').trim();
 
 // @huggingface/transformers' web build statically imports `onnxruntime-node` (it
 // picks node vs web at runtime via apis.IS_NODE_ENV, which is false in our
@@ -72,8 +79,8 @@ await build({
   outdir: 'dist',
   target: 'chrome120',
   define: {
-    __OWL_DRIVE_CLIENT_ID__: JSON.stringify(creds.clientId || ''),
-    __OWL_DRIVE_CLIENT_SECRET__: JSON.stringify(creds.clientSecret || ''),
+    __OWL_DRIVE_CHROME_CLIENT_ID__: JSON.stringify(chromeClientId),
+    __OWL_DRIVE_CLIENT_ID__: JSON.stringify(webClientId),
   },
   plugins: [stubOnnxNode, forceLocalOnnxRuntime],
   minify: PROD,
@@ -111,7 +118,13 @@ cpSync('src/app/app.html', 'dist/app.html');
 cpSync('src/app/app.css', 'dist/app.css');
 cpSync('src/offscreen/offscreen.html', 'dist/offscreen.html');
 cpSync('src/permission/enable.html', 'dist/enable.html');
-cpSync('manifest.json', 'dist/manifest.json');
+if (chromeClientId) {
+  const manifest = JSON.parse(readFileSync('manifest.json', 'utf8'));
+  manifest.oauth2 = { client_id: chromeClientId, scopes: DRIVE_SCOPES };
+  writeFileSync('dist/manifest.json', `${JSON.stringify(manifest, null, 2)}\n`);
+} else {
+  cpSync('manifest.json', 'dist/manifest.json');
+}
 // The manifest's name and description are messages. Each folder here is also what lets the
 // Web Store take a listing in that language.
 cpSync('_locales', 'dist/_locales', { recursive: true });

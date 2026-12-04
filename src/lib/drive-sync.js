@@ -2,7 +2,7 @@ import { connect, disconnect } from './drive/auth.js';
 import { ensureFolder } from './drive/client.js';
 
 const ENABLED = 'drive:enabled';
-const ORIGINS = ['https://www.googleapis.com/*', 'https://oauth2.googleapis.com/*'];
+const ORIGINS = ['https://www.googleapis.com/*'];
 
 export async function isEnabled() {
   return !!(await chrome.storage.local.get(ENABLED))[ENABLED];
@@ -20,7 +20,7 @@ export async function enable() {
 
 // Connect again, for a permission the first connection did not include (key backup).
 export async function reauthorize() {
-  await connect();
+  await connect({ forceFresh: true });
 }
 
 export async function disable() {

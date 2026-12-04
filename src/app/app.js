@@ -1474,17 +1474,29 @@ async function pressOver() {
   }
 }
 
+// Refreshes overlap: opening a note, a save, a move and every bookmark event each ask
+// for one, and each reads the notes at its own moment and takes its own time over them.
+// Whichever FINISHED last used to draw the list, so a reading from before a note was
+// moved could land after the reading from after it — the note was then listed, and
+// opened, back in the notebook it had left. Readings are numbered as they start, and
+// one that finishes behind a later reading is dropped: the list never goes back in time.
+let listReadings = 0;
+let listShown = 0; // the reading the list on screen came from
+
 async function refreshNoteList() {
   await pressOver();
   const inTrash = ui.activeFolder === ui.trashId;
   const driveEnabled = await isEnabled();
   if (!ui.rootId || !ui.activeFolder) return; // the app was reset meanwhile (tests)
   const folder = ui.activeFolder;
+  const reading = ++listReadings;
   let notes = await loadNotes(folder);
   const protection = ui.keyProtection; // see refreshKeyProtection
   // A press may have started while the notes loaded: redraw only once it is over.
   await pressOver();
   if (ui.activeFolder !== folder || !ui.rootId) return; // a newer refresh lists the new notebook
+  if (reading < listShown) return; // a later reading is already on screen
+  listShown = reading;
   const totalCount = notes.length;
   if (ui.query) notes = searchNotes(notes, ui.query);
   const list = orderNotes(notes);

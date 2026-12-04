@@ -74,9 +74,31 @@ const releaseManifest = readJson(releaseManifestPath, 'Release manifest');
 const packageJson = readJson(packagePath, 'package.json');
 const packageLock = readJson(lockPath, 'package-lock.json');
 
+const expectedDriveScopes = [
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.appdata',
+];
+
 if (sourceManifest && releaseManifest) {
-  if (readFileSync(sourceManifestPath).compare(readFileSync(releaseManifestPath)) !== 0) {
+  const { oauth2: releaseOauth2, ...releaseRest } = releaseManifest;
+  const { oauth2: sourceOauth2, ...sourceRest } = sourceManifest;
+  if (JSON.stringify(sourceRest) !== JSON.stringify(releaseRest)) {
     fail('dist/manifest.json is stale; rebuild before packaging');
+  }
+  if (!releaseOauth2 && !sourceOauth2 && readFileSync(sourceManifestPath).compare(readFileSync(releaseManifestPath)) !== 0) {
+    fail('dist/manifest.json is stale; rebuild before packaging');
+  }
+  if (releaseOauth2) {
+    const keys = Object.keys(releaseOauth2).sort();
+    if (keys.join(',') !== 'client_id,scopes') {
+      fail(`dist/manifest.json oauth2 must only declare client_id and scopes (got: ${keys.join(', ')})`);
+    }
+    if (typeof releaseOauth2.client_id !== 'string' || !releaseOauth2.client_id.endsWith('.apps.googleusercontent.com')) {
+      fail('dist/manifest.json oauth2.client_id must be a Google OAuth client ID');
+    }
+    if (!Array.isArray(releaseOauth2.scopes) || releaseOauth2.scopes.join(' ') !== expectedDriveScopes.join(' ')) {
+      fail('dist/manifest.json oauth2.scopes must match the two minimal Drive scopes');
+    }
   }
   if (sourceManifest.manifest_version !== 3) fail('manifest_version must be 3');
   const csp = sourceManifest.content_security_policy?.extension_pages || '';
@@ -193,6 +215,11 @@ const remoteLoaderPatterns = [
   /<script\b[^>]*\bsrc\s*=\s*["']https?:\/\//i,
   /\.src\s*=\s*["'`]https?:\/\//i,
 ];
+const embeddedSecretPatterns = [
+  [/GOCSPX-[A-Za-z0-9_-]{10,}/, 'embedded Google OAuth client secret'],
+  [/\bclient_secret\b/, 'OAuth client_secret reference'],
+  [/__OWL_DRIVE_CLIENT_SECRET__/, 'legacy OAuth client secret define'],
+];
 const knownRemoteCodeMarkers = [
   'cdnjs.cloudflare.com',
   'cdn.jsdelivr.net/npm',
@@ -230,6 +257,9 @@ for (const path of files) {
   }
   if (!textExtensions.has(extname(path).toLowerCase())) continue;
   const contents = readFileSync(path, 'utf8');
+  for (const [pattern, label] of embeddedSecretPatterns) {
+    if (pattern.test(contents)) fail(`${relativePath} contains ${label}`);
+  }
   for (const marker of knownRemoteCodeMarkers) {
     if (contents.toLowerCase().includes(marker.toLowerCase())) {
       fail(`${relativePath} contains forbidden remote-code marker: ${marker}`);

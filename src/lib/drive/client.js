@@ -1,4 +1,4 @@
-import { getAccessToken } from './auth.js';
+import * as auth from './auth.js';
 import { DRIVE_FILES_URL, DRIVE_UPLOAD_URL, ATTACH_FOLDER_NAME, MAX_ATTACH_BYTES } from './config.js';
 import { DRIVE_REQUEST_TIMEOUT_MS, uploadTimeoutMs, fetchWithDeadline, downloadWithStallDeadline } from './deadline.js';
 
@@ -6,9 +6,18 @@ const FOLDER_KEY = 'drive:folderId';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 async function authedFetch(url, { timeoutMs = DRIVE_REQUEST_TIMEOUT_MS, ...opts } = {}) {
-  const token = await getAccessToken();
-  const headers = { ...(opts.headers || {}), Authorization: `Bearer ${token}` };
-  const res = await fetchWithDeadline(url, { ...opts, headers }, timeoutMs);
+  let token = await auth.getAccessToken();
+  const attempt = (bearer) => fetchWithDeadline(
+    url,
+    { ...opts, headers: { ...(opts.headers || {}), Authorization: `Bearer ${bearer}` } },
+    timeoutMs,
+  );
+  let res = await attempt(token);
+  if (res.status === 401 && typeof auth.invalidateToken === 'function') {
+    await auth.invalidateToken(token);
+    token = await auth.getAccessToken();
+    res = await attempt(token);
+  }
   if (!res.ok) {
     const err = new Error(`Drive API ${res.status} for ${url}`);
     err.status = res.status;
@@ -88,8 +97,18 @@ export async function uploadFile({ name, mime, bytes, hash }) {
 }
 
 export async function getMedia(fileId) {
-  const token = await getAccessToken();
-  return downloadWithStallDeadline(`${DRIVE_FILES_URL}/${fileId}?alt=media`, { headers: { Authorization: `Bearer ${token}` } });
+  const url = `${DRIVE_FILES_URL}/${fileId}?alt=media`;
+  let token = await auth.getAccessToken();
+  try {
+    return await downloadWithStallDeadline(url, { headers: { Authorization: `Bearer ${token}` } });
+  } catch (err) {
+    if (err?.status === 401 && typeof auth.invalidateToken === 'function') {
+      await auth.invalidateToken(token);
+      token = await auth.getAccessToken();
+      return downloadWithStallDeadline(url, { headers: { Authorization: `Bearer ${token}` } });
+    }
+    throw err;
+  }
 }
 
 // Overwrite an existing file's bytes (simple media update). Returns the fileId.

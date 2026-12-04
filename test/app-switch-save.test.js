@@ -448,6 +448,50 @@ describe('fixes from the third real-Chrome round', () => {
     }
   });
 
+  // The list is redrawn by whoever asks — opening a note, a move, a bookmark event — and
+  // each reads the notes at its own moment. Whichever finished last used to win, so a
+  // reading from BEFORE a move could land after the one from after it, and the moved note
+  // was listed, and then opened, back where it had been. That is what made the test above
+  // fail on a busy machine; here the order is forced instead of left to chance.
+  it('does not let a list reading from before a move replace the one from after it', async () => {
+    const { bm, root } = await boot([
+      { id: 'b1', title: 'Books', body: 'dune', created: 1000 },
+      { id: 'p1', title: 'Plan', body: 'start', created: 2000 },
+    ], { setup: ({ bm: b, root: r }) => b.createNotebook(r, 'Work') });
+    // Hold the list refresh that opening Books starts, at its last step (reading the
+    // device-local notes): by then it has read where every bookmarked note is. Other
+    // readers of the notes — the Ask index, the Trash count — pass straight through.
+    const realGet = chrome.storage.local.get;
+    let held = false;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    chrome.storage.local.get = async function get(keys) {
+      if (keys === null && !held && /refreshNoteList[\s\S]*openBookmark/.test(new Error().stack)) {
+        held = true;
+        await gate;
+      }
+      return realGet.apply(this, [keys]);
+    };
+    try {
+      card('Books').click(); // its list refresh has read Plan in All notes, and is held
+      await waitFor(() => editorTitle() === 'Books' && held);
+      const plan = (await bm.allNotes(root)).find((n) => n.title === 'Plan');
+      const drop = new Event('drop', { bubbles: true, cancelable: true });
+      drop.dataTransfer = { getData: (kind) => (kind === 'text/plain' ? plan.bookmarkId : '') };
+      row('Work').dispatchEvent(drop);
+      await waitFor(() => /Note moved/.test(document.getElementById('toast').textContent));
+      await sleep(100); // every refresh the move itself caused has drawn the list
+      release(); // …and now the reading from before the move arrives, last
+      await sleep(100);
+      card('Plan').click();
+      await waitFor(() => editorTitle() === 'Plan');
+      expect(document.querySelector('#editor .editor-breadcrumb').textContent).toContain('Work');
+    } finally {
+      chrome.storage.local.get = realGet;
+      release();
+    }
+  });
+
   it('notices another device\'s edit that lands while its own save is finishing', async () => {
     const { bm, encode, ids } = await boot([{ id: 'p1', title: 'Plan', body: 'v0', created: 2000, version: 1 }]);
     const restore = slowDown(chrome.storage.local, 'set', 150); // the save's tail after its bookmark write

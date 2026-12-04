@@ -58,7 +58,11 @@ export async function downloadWithStallDeadline(url, opts, { startMs = DRIVE_REQ
   arm();
   try {
     const res = await fetch(url, { ...opts, signal: controller.signal });
-    if (!res.ok) throw new Error(`Drive API ${res.status} for ${url}`);
+    if (!res.ok) {
+      const err = new Error(`Drive API ${res.status} for ${url}`);
+      err.status = res.status;
+      throw err;
+    }
     limit = stallMs;
     arm();
     const reader = res.body?.getReader?.();

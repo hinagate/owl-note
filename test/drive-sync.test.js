@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { installFakeChrome } from './helpers/fake-chrome.js';
 import * as auth from '../src/lib/drive/auth.js';
 import * as client from '../src/lib/drive/client.js';
-import { isEnabled, enable, disable } from '../src/lib/drive-sync.js';
+import { isEnabled, enable, disable, reauthorize } from '../src/lib/drive-sync.js';
 
 vi.mock('../src/lib/drive/auth.js', () => ({ connect: vi.fn(async () => {}), disconnect: vi.fn(async () => {}) }));
 vi.mock('../src/lib/drive/client.js', () => ({ ensureFolder: vi.fn(async () => 'FOLDER') }));
@@ -18,7 +18,7 @@ describe('drive-sync', () => {
 
   it('enable requests host permission, connects, and sets the flag', async () => {
     await enable();
-    expect(chrome.permissions.request).toHaveBeenCalledWith({ origins: ['https://www.googleapis.com/*', 'https://oauth2.googleapis.com/*'] });
+    expect(chrome.permissions.request).toHaveBeenCalledWith({ origins: ['https://www.googleapis.com/*'] });
     expect(auth.connect).toHaveBeenCalled();
     expect(client.ensureFolder).toHaveBeenCalled(); // create the folder so it's visible right away
     expect(await isEnabled()).toBe(true);
@@ -29,6 +29,11 @@ describe('drive-sync', () => {
     await expect(enable()).rejects.toThrow();
     expect(auth.connect).not.toHaveBeenCalled();
     expect(await isEnabled()).toBe(false);
+  });
+
+  it('reauthorize requests a fresh connection', async () => {
+    await reauthorize();
+    expect(auth.connect).toHaveBeenCalledWith({ forceFresh: true });
   });
 
   it('disable clears the flag and disconnects', async () => {
