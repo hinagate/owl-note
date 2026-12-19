@@ -27,12 +27,28 @@ describe('while listening', () => {
     expect(panel.el.hidden).toBe(true);
   });
 
-  it('asks for the words, then shows them as they are heard', () => {
+  it('shows a starting status before listening, then shows words as they are heard', () => {
+    panel.preparing();
+    expect(panel.el.hidden).toBe(false);
+    expect(panel.el.classList.contains('is-listening')).toBe(false);
+    expect(text('.practice-status')).toBe('Starting microphone…');
     panel.listening();
     expect(panel.el.hidden).toBe(false);
+    expect(panel.el.classList.contains('is-listening')).toBe(true);
+    expect(q('.practice-status').classList.contains('is-transcript')).toBe(false);
     expect(text('.practice-status')).toBe('Listening… say it now.');
     panel.listening('I thought the');
+    expect(panel.el.classList.contains('is-listening')).toBe(true);
+    expect(q('.practice-status').classList.contains('is-transcript')).toBe(true);
     expect(text('.practice-status')).toBe('I thought the');
+    panel.working('Listening to the recording…');
+    expect(panel.el.classList.contains('is-listening')).toBe(false);
+    panel.listening('again');
+    panel.show({ comparison: compareWords('again', 'again'), heard: 'again', blob });
+    expect(panel.el.classList.contains('is-listening')).toBe(false);
+    panel.listening('one more');
+    panel.clear();
+    expect(panel.el.classList.contains('is-listening')).toBe(false);
   });
 
   // A paragraph being said: the whole of it would push everything else off the bar.
@@ -90,6 +106,42 @@ describe('the words of a take', () => {
   it('still offers the recording where the words cannot be checked at all', () => {
     panel.show({ comparison: null, heard: '', blob });
     expect(text('.practice-summary')).toBe('Recorded. This browser cannot check the words on this device.');
+    expect(q('.practice-play')).toBeTruthy();
+  });
+
+  it('makes missed and different words clickable to hear the correct pronunciation', () => {
+    const onHearWord = vi.fn();
+    panel = createPracticePanel({ onHearWord, Player: FakePlayer });
+    document.body.replaceChildren(panel.el);
+    panel.show({
+      comparison: compareWords('the leather and whole weekend', 'the weather and weekend'),
+      heard: 'the weather and weekend',
+      blob,
+    });
+    const words = panel.el.querySelectorAll('.practice-word');
+    expect(words[0].querySelector('button')).toBeNull(); // heard
+    const diffBtn = words[1].querySelector('button');
+    const missBtn = words[3].querySelector('button');
+    expect(diffBtn).toBeTruthy();
+    expect(missBtn).toBeTruthy();
+    expect(missBtn.textContent).toBe('whole');
+    expect(missBtn.getAttribute('aria-label')).toBe('Not heard. Hear “whole”');
+    expect(diffBtn.getAttribute('aria-label')).toBe('Heard as “weather”. Hear “leather”');
+
+    // Stops the reader's own recording before playing the word.
+    q('.practice-play').click();
+    expect(FakePlayer.made[0].paused).toBe(false);
+    missBtn.click();
+    expect(FakePlayer.made[0].paused).toBe(true);
+    expect(onHearWord).toHaveBeenCalledWith('whole', missBtn);
+    diffBtn.click();
+    expect(onHearWord).toHaveBeenCalledWith('leather', diffBtn);
+  });
+
+  it('shows what was heard when Japanese cannot be compared without readings loaded', () => {
+    panel.show({ comparison: null, heard: 'きょうは', blob });
+    expect(text('.practice-summary')).toBe('Recorded. Turn on pronunciation (ˈɑ) to compare Japanese readings word by word.');
+    expect(text('.practice-heard')).toBe('Heard: “きょうは”');
     expect(q('.practice-play')).toBeTruthy();
   });
 });

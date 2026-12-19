@@ -461,17 +461,18 @@ describe('fixes from the third real-Chrome round', () => {
     // Hold the list refresh that opening Books starts, at its last step (reading the
     // device-local notes): by then it has read where every bookmarked note is. Other
     // readers of the notes — the Ask index, the Trash count — pass straight through.
-    const realGet = chrome.storage.local.get;
+    const mirror = await import('../src/lib/mirror.js');
+    const realLocalOnly = mirror.localOnlyBackups;
     let held = false;
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
-    chrome.storage.local.get = async function get(keys) {
-      if (keys === null && !held && /refreshNoteList[\s\S]*openBookmark/.test(new Error().stack)) {
+    const spy = vi.spyOn(mirror, 'localOnlyBackups').mockImplementation(async function localOnly(folders) {
+      if (!held && /refreshNoteList[\s\S]*openBookmark/.test(new Error().stack)) {
         held = true;
         await gate;
       }
-      return realGet.apply(this, [keys]);
-    };
+      return realLocalOnly.call(this, folders);
+    });
     try {
       card('Books').click(); // its list refresh has read Plan in All notes, and is held
       await waitFor(() => editorTitle() === 'Books' && held);
@@ -487,7 +488,7 @@ describe('fixes from the third real-Chrome round', () => {
       await waitFor(() => editorTitle() === 'Plan');
       expect(document.querySelector('#editor .editor-breadcrumb').textContent).toContain('Work');
     } finally {
-      chrome.storage.local.get = realGet;
+      spy.mockRestore();
       release();
     }
   });

@@ -567,10 +567,21 @@ describe('in the editor', () => {
     expect(shownBar()).toBeNull();
   });
 
-  it('offers nothing with readings off', async () => {
+  it('offers it on a word in the preview even with readings off, and cleans up when the note closes', async () => {
     const editor = renderEditor(document.getElementById('editor-root'), { body: 'apple', phonetics: { enabled: false, segmenter } });
     await select(document.querySelector('.preview-body'));
+    expect(shownBar()).toBeTruthy();
+    expect(playButton().getAttribute('aria-label')).toBe('Hear this');
+    editor.destroy();
     expect(shownBar()).toBeNull();
+  });
+
+  it('keeps the bar open across preview refreshes while readings are off', async () => {
+    const editor = renderEditor(document.getElementById('editor-root'), { body: 'apple', phonetics: { enabled: false, segmenter } });
+    await select(document.querySelector('.preview-body'));
+    expect(shownBar()).toBeTruthy();
+    editor.refresh();
+    expect(shownBar()).toBeTruthy();
     editor.destroy();
   });
 });

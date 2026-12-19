@@ -24,6 +24,26 @@ function icon(path, className) {
 const PLAY = 'M8 5.5v13l10.5-6.5L8 5.5z';
 const STOP = 'M7 7h10v10H7z';
 
+function wordSpeakerIcon() {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('practice-word-icon');
+  const body = document.createElementNS(SVG, 'path');
+  body.setAttribute('d', 'M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4z');
+  body.setAttribute('fill', 'currentColor');
+  const waves = document.createElementNS(SVG, 'path');
+  waves.setAttribute('d', 'M15 9a4 4 0 0 1 0 6M17.5 6.5a7.5 7.5 0 0 1 0 11');
+  waves.setAttribute('fill', 'none');
+  waves.setAttribute('stroke', 'currentColor');
+  waves.setAttribute('stroke-width', '2');
+  waves.setAttribute('stroke-linecap', 'round');
+  svg.append(body, waves);
+  return svg;
+}
+
 const WORD_TITLES = {
   heard: () => 'Heard',
   different: (word) => (word.as ? `Heard as “${word.as}”` : 'Heard differently'),
@@ -137,10 +157,12 @@ function summary(comparison) {
 }
 
 /**
- * @param {{ onAgain?: () => void, Player?: typeof Audio }} [options]
+ * @param {{ onAgain?: () => void, onHearWord?: ((word: string, button: HTMLButtonElement) => void)|null,
+ *   Player?: typeof Audio }} [options]
  */
 export function createPracticePanel({
   onAgain = () => {},
+  onHearWord = null,
   Player = globalThis.Audio,
   // Once per repaint, so the pointer moves as smoothly as the screen can show it.
   nextFrame = (step) => (globalThis.requestAnimationFrame ? globalThis.requestAnimationFrame(step) : setTimeout(step, 16)),
@@ -203,6 +225,7 @@ export function createPracticePanel({
     graph = null;
     if (clipUrl) URL.revokeObjectURL(clipUrl);
     clipUrl = null;
+    el.classList.remove('is-listening');
     el.replaceChildren();
     el.hidden = true;
   };
@@ -218,18 +241,31 @@ export function createPracticePanel({
     el,
     clear,
 
-    /** While the microphone is open: what has been heard so far. */
-    listening(interim = '') {
+    /** While the microphone and recogniser are starting up. */
+    preparing() {
       stopPlayer();
+      el.classList.remove('is-listening');
       el.hidden = false;
-      const said = interim.length > INTERIM_CHARS ? `…${interim.slice(-INTERIM_CHARS)}` : interim;
-      const status = line('practice-status', said || 'Listening… say it now.');
+      const status = line('practice-status', 'Starting microphone…');
       status.setAttribute('role', 'status');
       el.replaceChildren(status);
     },
 
+    /** While the microphone is open: what has been heard so far. */
+    listening(interim = '') {
+      stopPlayer();
+      el.classList.add('is-listening');
+      el.hidden = false;
+      const said = interim.length > INTERIM_CHARS ? `…${interim.slice(-INTERIM_CHARS)}` : interim;
+      const status = line(said ? 'practice-status is-transcript' : 'practice-status', said || 'Listening… say it now.');
+      status.setAttribute('role', 'status');
+      el.replaceChildren(status);
+      status.scrollTop = status.scrollHeight;
+    },
+
     /** Between the take and its result. */
     working(message) {
+      el.classList.remove('is-listening');
       el.hidden = false;
       const status = line('practice-status', message);
       status.setAttribute('role', 'status');
@@ -255,16 +291,35 @@ export function createPracticePanel({
           const item = document.createElement('span');
           item.className = `practice-word ${word.status}`;
           item.dataset.word = String(i);
-          item.title = WORD_TITLES[word.status](word);
-          const text = document.createElement('span');
-          text.className = 'practice-word-text';
-          text.textContent = word.text;
-          item.append(text);
+          const wordTitle = WORD_TITLES[word.status](word);
+          item.title = wordTitle;
+          const canHear = onHearWord && (word.status === 'missed' || word.status === 'different');
+          if (canHear) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'practice-word-text practice-word-play';
+            button.title = `${wordTitle} — click to hear`;
+            button.setAttribute('aria-label', `${wordTitle}. Hear “${word.text}”`);
+            button.append(word.text, wordSpeakerIcon());
+            button.addEventListener('click', () => {
+              stopPlayer();
+              onHearWord(word.text, button);
+            });
+            item.append(button);
+          } else {
+            const text = document.createElement('span');
+            text.className = 'practice-word-text';
+            text.textContent = word.text;
+            item.append(text);
+          }
           words.append(item);
         });
         parts.push(words);
         const everyWord = comparison.heard === comparison.total && !comparison.extra.length;
         if (!everyWord && heard) parts.push(line('practice-heard', `Heard: “${heard}”`));
+      } else if (heard) {
+        parts.push(line('practice-summary', 'Recorded. Turn on pronunciation (ˈɑ) to compare Japanese readings word by word.'));
+        parts.push(line('practice-heard', `Heard: “${heard}”`));
       } else {
         parts.push(line('practice-summary', unclear
           ? 'Recorded, but the words could not be made out. Try again, a little closer to the microphone.'

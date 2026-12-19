@@ -1,7 +1,7 @@
 // src/app/editor.js
 import { renderMarkdown } from '../lib/markdown.js';
 import { imageFileToDataUri, blobToDataURL, shouldFitWidth } from '../lib/image-downscale.js';
-import { extractImages, inlineImages, pruneAttachments, attachFile, listFileRefs, linkifyFileRefs, referencedAttachmentIds } from '../lib/note-images.js';
+import { extractImages, pruneAttachments, attachFile, listFileRefs, linkifyFileRefs, referencedAttachmentIds } from '../lib/note-images.js';
 import { rememberCopiedAttachments, addCopiedBytes } from '../lib/copied-attachments.js';
 import { getBytes } from '../lib/attachment-store.js';
 import { relativeTime } from '../lib/relative-time.js';
@@ -650,13 +650,15 @@ export function renderEditor(
   }
   const content = document.createElement('div');
   content.className = 'preview-content';
-  // Selecting a word offers to read it aloud, while readings are showing.
+  // Selecting a word in the preview offers to read it aloud, even with readings off.
   const pronounce = createPronounceBar({
     root: content,
-    isActive: () => content.classList.contains('phonetics'),
-    // For saying a selection back: the same dictionary and word-cutting the readings use.
+    isActive: () => true,
+    // For saying a selection back: the same dictionary and word-cutting the readings use,
+    // loaded on demand when practising even if ruby annotations are turned off.
     readingOf: (word) => phonetics?.readingOf?.(word) || null,
-    segmenter: () => phonetics?.segmenter?.() || null,
+    segmenter: () => phonetics?.practiceSegmenter?.() || phonetics?.segmenter?.() || null,
+    ensurePracticeLanguage: (lang) => phonetics?.ensurePracticeLanguage?.(lang),
   });
   preview.appendChild(content);
 
@@ -925,22 +927,38 @@ export function renderEditor(
     if (refocus) lightboxClose.focus();
   }
 
+  const OWL_ATT_SRC_RE = /^data:image\/gif;base64,owlAtt([A-Za-z0-9]+)x$/;
+
   function decoratePreviewImages(root) {
-    // Which attachment each photo shows, and which of that attachment's references it
-    // is: what the viewer's Edit needs to put the edited photo back in its place. The
-    // preview inlines each owl-img ref as its bytes, in order, so the src identifies it.
-    const idBySrc = new Map();
-    for (const att of atts) {
-      const src = loadedImageData.get(att.id) || att.dataUri;
-      if (src) idBySrc.set(src, att.id);
-    }
+    // Hydrate owl-img stand-ins directly onto rendered <img> elements so multi-MB data
+    // URIs never pass through placeholder regexes, linkify, marked, DOMPurify, HTML
+    // parsing, or Map hashing.
+    let idBySrc = null;
     const seen = new Map();
     for (const img of root.querySelectorAll('img')) {
+      img.decoding = 'async';
       img.tabIndex = 0;
       img.title = img.title || 'Click to enlarge';
       img.setAttribute('role', 'button');
       img.setAttribute('aria-label', `Enlarge ${img.alt || 'note image'}`);
-      const id = idBySrc.get(img.getAttribute('src'));
+      const rawSrc = img.getAttribute('src') || '';
+      const standIn = OWL_ATT_SRC_RE.exec(rawSrc);
+      let id = null;
+      if (standIn) {
+        id = standIn[1];
+        const att = attById(id);
+        const src = loadedImageData.get(id) || att?.dataUri;
+        if (src) img.setAttribute('src', src);
+      } else {
+        if (!idBySrc) {
+          idBySrc = new Map();
+          for (const att of atts) {
+            const src = loadedImageData.get(att.id) || att.dataUri;
+            if (src) idBySrc.set(src, att.id);
+          }
+        }
+        id = idBySrc.get(rawSrc) || null;
+      }
       if (!id) continue;
       img.dataset.owlImg = id;
       img.dataset.owlImgNth = String(seen.get(id) || 0);
@@ -1269,7 +1287,7 @@ export function renderEditor(
     // Measure what would actually be saved — prune attachments whose owl-img ref is no
     // longer in the body, so the meter drops when an image is removed (matches onSave).
     Promise.resolve(measure({ title: titleInput.value, body: ta.value, attachments: pruneAttachments(ta.value, atts) }))
-      .then(({ bytes, warn, max, usesDrive = false }) => {
+      .then(({ bytes, warn, max, usesDrive = false, approx = false }) => {
         if (seq !== sizeSeq) return;
         // A note that keeps anything in Drive — its body, its attachments, or both —
         // has no meaningful bookmark size to report, because the parts that make it big
@@ -1282,10 +1300,12 @@ export function renderEditor(
           return;
         }
         // Everything else lives entirely in its bookmark URL, so the cap is real.
-        sizeBadge.textContent = `${(bytes / 1024).toFixed(1)} / ${Math.round(max / 1024)} KB`;
+        sizeBadge.textContent = approx
+          ? `>${Math.round(max / 1024)} KB`
+          : `${(bytes / 1024).toFixed(1)} / ${Math.round(max / 1024)} KB`;
         sizeBadge.title = "This note's compressed size inside its bookmark URL. Over the cap it won't sync across devices.";
-        sizeBadge.classList.toggle('over', bytes > max);
-        sizeBadge.classList.toggle('warn', bytes > warn && bytes <= max);
+        sizeBadge.classList.toggle('over', approx || bytes > max);
+        sizeBadge.classList.toggle('warn', !approx && bytes > warn && bytes <= max);
       })
       .catch(() => { /* sizing is best-effort; never block editing */ });
   };
@@ -1413,7 +1433,7 @@ export function renderEditor(
   }
 
   // Drive-backed images have no inline dataUri on this device — fetch + cache them,
-  // then re-render so they appear. Sync inlineImages (in refresh) shows what's local first.
+  // then re-render so they appear. Sync stand-ins (in refresh) show what's local first.
   function resolveDriveImages() {
     const referenced = new Set(imageRefIds(ta.value));
     const pending = atts.filter((a) => referenced.has(a.id) && a.driveFileId && !a.dataUri && !loadedImageData.has(a.id)
@@ -1449,9 +1469,12 @@ export function renderEditor(
   // the raw markdown. The backdrop mirrors the textarea text and aligns 1:1 (monospace).
   const HL_RE = /!\[[^\]]*\]\(owl-img:[A-Za-z0-9]+\)|\[[^\]]*\]\(owl-file:[A-Za-z0-9]+\)/g;
   const escHtml = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-  function withImagePlaceholders(body) {
+  function withPreviewImages(body) {
     return String(body ?? '').replace(PREVIEW_IMG_REF_RE, (whole, alt, id) => {
       const att = attById(id);
+      if (att && (loadedImageData.has(id) || att.dataUri)) {
+        return `![${alt}](data:image/gif;base64,owlAtt${id}x)`;
+      }
       const failed = failedImageIds.has(id) || (!att && !recoveringImageIds.has(id));
       const state = failed ? 'failed' : 'loading';
       const label = failed ? 'Image unavailable' : 'Loading image…';
@@ -1502,14 +1525,11 @@ export function renderEditor(
     }
     const bodyEl = document.createElement('div');
     bodyEl.className = 'preview-body';
-    const previewAttachments = atts.map((att) => loadedImageData.has(att.id)
-      ? { ...att, dataUri: loadedImageData.get(att.id) }
-      : att);
-    const previewBody = withImagePlaceholders(inlineImages(ta.value, previewAttachments));
+    const previewBody = withPreviewImages(ta.value);
     // This runs on every edit, ahead of the autosave, so a note the parser cannot take must
     // lose only its preview. Throwing here would stop the note from saving at all.
     try {
-      bodyEl.innerHTML = renderMarkdown(linkifyFileRefs(previewBody)); // local images inline; remote images show progress until hydrated
+      bodyEl.innerHTML = renderMarkdown(linkifyFileRefs(previewBody)); // stand-ins hydrated directly in decoratePreviewImages
     } catch (error) {
       console.warn('Could not render the preview:', error);
       bodyEl.textContent = 'This note is too large to preview. You can still edit and save it.';
@@ -1529,12 +1549,8 @@ export function renderEditor(
     // the time the reader's next keystroke repaints the preview.
     const segment = phonetics?.enabled ? phonetics.segmenter?.() : null;
     content.classList.toggle('phonetics', !!segment);
-    if (segment) {
-      annotateRuby(content, segment);
-      pronounce.prime(); // the voice list takes a moment to fill, so have it ready by the first click
-    } else {
-      pronounce.hide();
-    }
+    if (segment) annotateRuby(content, segment);
+    pronounce.prime(); // the voice list takes a moment to fill, so have it ready by the first click
     renderChips();
     updateNoteSearch();
     showRevealed(); // the rebuild just dropped its highlight
@@ -2118,6 +2134,7 @@ export function renderEditor(
     // the version from another device), so nothing still pending here may save it.
     destroy: ({ discard = false } = {}) => {
       destroyed = true;
+      sizeSeq += 1; // drop any pending size measurement from this editor
       pronounce.destroy();
       clearTimeout(refreshTimer);
       clearRevealed();

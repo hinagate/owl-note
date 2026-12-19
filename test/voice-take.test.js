@@ -274,11 +274,86 @@ describe('startTake', () => {
   });
 
   it('can be stopped before the microphone has even opened', async () => {
-    const { scope } = fakeBrowser({ levels: loud(500) });
-    const take = startTake({ lang: 'en', scope });
+    const { scope, state } = fakeBrowser({ levels: loud(500) });
+    const onReady = vi.fn();
+    const take = startTake({ lang: 'en', onReady, scope });
     take.stop();
     await vi.advanceTimersByTimeAsync(3000);
     await expect(take.done).resolves.toMatchObject({ ended: 'nothing' });
+    expect(onReady).not.toHaveBeenCalled();
+    expect(state.tracksStopped).toBe(1);
+    expect(state.recorders).toHaveLength(0);
+  });
+
+  it('starts the recorder before the recogniser, and signals ready only once both are live', async () => {
+    const { scope, state } = fakeBrowser({ levels: [...quiet(200)] });
+    const order = [];
+    const origRecorder = scope.MediaRecorder;
+    scope.MediaRecorder = class extends origRecorder {
+      start() {
+        order.push('recorder.start');
+        super.start();
+      }
+    };
+    const origRecognition = scope.SpeechRecognition;
+    scope.SpeechRecognition = class extends origRecognition {
+      start(input) {
+        order.push('recognition.start');
+        super.start(input);
+      }
+    };
+    scope.SpeechRecognition.prototype.processLocally = false;
+    const onReady = vi.fn();
+    const take = startTake({ lang: 'en', onReady, scope });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(order).toEqual(['recorder.start', 'recognition.start']);
+    expect(onReady).not.toHaveBeenCalled();
+
+    state.recorders[0].onstart?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onReady).not.toHaveBeenCalled(); // still waiting for the recogniser's audio pipeline
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(onReady).not.toHaveBeenCalled();
+
+    state.recognitions[0].onaudiostart?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onReady).toHaveBeenCalledTimes(1);
+
+    // Silence timeout starts from ready (2 s in), not from before the recogniser started.
+    let finished = false;
+    take.done.then(() => { finished = true; });
+    await vi.advanceTimersByTimeAsync(7500);
+    expect(finished).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect((await take.done).ended).toBe('nothing');
+  });
+
+  it('resumes a suspended AudioContext before metering', async () => {
+    const { scope } = fakeBrowser({ levels: [...loud(5), ...quiet(60)] });
+    const resume = vi.fn(async () => {});
+    const OrigContext = scope.AudioContext;
+    scope.AudioContext = class extends OrigContext {
+      constructor() { super(); this.state = 'suspended'; }
+      resume() { return resume(); }
+    };
+    const take = startTake({ lang: 'en', scope });
+    await vi.advanceTimersByTimeAsync(6000);
+    await take.done;
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
+
+  it('rebuilds finals from index 0 so re-emitted results are never duplicated', async () => {
+    const { scope, state } = fakeBrowser({ levels: [...quiet(5), ...loud(20), ...quiet(60)] });
+    const take = startTake({ lang: 'en', scope });
+    await vi.advanceTimersByTimeAsync(600);
+    const first = Object.assign([{ transcript: 'the light' }], { isFinal: true });
+    const second = Object.assign([{ transcript: 'is bright' }], { isFinal: true });
+    state.recognitions[0].onresult?.({ resultIndex: 0, results: [first] });
+    state.recognitions[0].onresult?.({ resultIndex: 0, results: [first, second] });
+    await vi.advanceTimersByTimeAsync(6000);
+    const result = await take.done;
+    expect(result.heard).toBe('the light is bright');
   });
 });
 

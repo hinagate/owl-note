@@ -45,11 +45,11 @@ const micScope = () => ({ navigator: { mediaDevices: { getUserMedia() {} } }, Me
 const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => { setTimeout(r, 0); }); };
 let root;
 let bars;
-function mount({ storage = fakeStorage(), scope = micScope(), readingOf = null, segmenter = null } = {}) {
+function mount({ storage = fakeStorage(), scope = micScope(), readingOf = null, segmenter = null, ensurePracticeLanguage = null } = {}) {
   const synth = fakeSynth();
   const bar = createPronounceBar({
     root, isActive: () => true, synth, Utterance: FakeUtterance, storage, voiceSource: createVoiceSource(synth, { settleMs: 0 }),
-    scope, readingOf, segmenter,
+    scope, readingOf, segmenter, ensurePracticeLanguage,
   });
   bars.push(bar);
   return { synth, storage, bar };
@@ -222,23 +222,32 @@ describe('the microphone chosen in Settings', () => {
 });
 
 describe('a take', () => {
-  it('listens, with the button turned into Stop', async () => {
+  it('waits to say "say it now" until the recorder and recogniser are ready', async () => {
     mount();
     await select(document.getElementById('en'));
     await click(mic());
     expect(take.started).toHaveLength(1);
     expect(lastTake().options.lang).toBe('en');
     expect(lastTake().options.recognise).toBe(true);
+    expect(mic().classList.contains('preparing')).toBe(true);
+    expect(mic().classList.contains('recording')).toBe(false);
+    expect(mic().getAttribute('aria-label')).toBe('Stop');
+    expect($('.practice-status').textContent).toBe('Starting microphone…');
+
+    lastTake().options.onReady();
+    expect(mic().classList.contains('preparing')).toBe(false);
     expect(mic().classList.contains('recording')).toBe(true);
     expect(mic().getAttribute('aria-label')).toBe('Stop');
     expect($('.practice-status').textContent).toBe('Listening… say it now.');
   });
 
-  it('shows the words as the recogniser writes them', async () => {
+  it('shows the words as the recogniser writes them, even if interim arrives early', async () => {
     mount();
     await select(document.getElementById('en'));
     await click(mic());
     lastTake().options.onInterim('the');
+    expect(mic().classList.contains('preparing')).toBe(false);
+    expect(mic().classList.contains('recording')).toBe(true);
     expect($('.practice-status').textContent).toBe('the');
   });
 
@@ -304,13 +313,21 @@ describe('a take', () => {
     expect(take.started).toHaveLength(2);
   });
 
-  it('takes two spellings of one spoken word as heard', async () => {
-    const readings = { their: 'ðɛr', there: 'ðɛr', the: 'ðə', light: 'laɪt', lite: 'laɪt' };
+  it('takes two spellings of one spoken word as heard, ignoring stress marks and dots', async () => {
+    const readings = { the: 'ðə', light: 'ˈlaɪt', lite: 'laɪt' };
     mount({ readingOf: (word) => readings[word] || null });
     await select(document.getElementById('en'));
     await click(mic());
     await finish(lastTake(), { heard: 'the lite' });
     expect($('.practice-summary').textContent).toBe('Every word was heard.');
+  });
+
+  it('loads the practice language table on demand when practising', async () => {
+    const ensurePracticeLanguage = vi.fn(async () => {});
+    mount({ ensurePracticeLanguage });
+    await select(document.getElementById('en'));
+    await click(mic());
+    expect(ensurePracticeLanguage).toHaveBeenCalledWith('en');
   });
 
   it('compares Japanese by its reading', async () => {
@@ -323,6 +340,42 @@ describe('a take', () => {
     expect(lastTake().options.lang).toBe('ja');
     await finish(lastTake(), { heard: 'きょうは' });
     expect($('.practice-summary').textContent).toBe('Every word was heard.');
+  });
+
+  it('plays the correct pronunciation when clicking a red-underlined missed word', async () => {
+    const { synth } = mount();
+    await select(document.getElementById('en'));
+    await click(mic());
+    await finish(lastTake(), { heard: 'the' });
+    const missBtn = document.querySelector('.practice-word.missed button');
+    expect(missBtn).toBeTruthy();
+    expect(missBtn.textContent).toBe('light');
+
+    await click(missBtn);
+    expect(synth.spoken).toHaveLength(1);
+    const utt = synth.spoken[0];
+    expect(utt.text).toBe('light');
+    expect(utt.voice).toBe(MARK);
+    utt.onstart();
+    expect(missBtn.classList.contains('speaking')).toBe(true);
+    expect($('.pronounce-play').classList.contains('speaking')).toBe(false);
+    utt.onend();
+    expect(missBtn.classList.contains('speaking')).toBe(false);
+  });
+
+  it('plays a different word slowly when Slow is checked', async () => {
+    const { synth } = mount();
+    await select(document.getElementById('en'));
+    $('.pronounce-slow input').checked = true;
+    await click(mic());
+    await finish(lastTake(), { heard: 'the night' });
+    const diffBtn = document.querySelector('.practice-word.different button');
+    expect(diffBtn).toBeTruthy();
+
+    await click(diffBtn);
+    expect(synth.spoken).toHaveLength(1);
+    expect(synth.spoken[0].text).toBe('light');
+    expect(synth.spoken[0].rate).toBeLessThan(1);
   });
 });
 

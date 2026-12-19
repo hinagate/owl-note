@@ -54,4 +54,46 @@ describe('mirror', () => {
     expect(await mirror.localOnlyBackups('F1')).toHaveLength(0);
     expect((await mirror.localOnlyBackups('F2'))[0].id).toBe(a.id);
   });
+
+  it('caches note metadata without attachment data URIs across repeated listings', async () => {
+    const big = createNote({
+      body: '![page](owl-img:h1)',
+      attachments: [{ id: 'h1', name: 'page.png', mime: 'image/png', dataUri: 'data:image/png;base64,AAAA' }],
+    });
+    await mirror.saveBackup(big, { folderId: 'F1', localOnly: true });
+    const origGet = chrome.storage.local.get.bind(chrome.storage.local);
+    let fullReads = 0;
+    chrome.storage.local.get = async (keys) => {
+      if (keys == null) fullReads += 1;
+      return origGet(keys);
+    };
+
+    const [first, second] = await Promise.all([
+      mirror.localOnlyBackups('F1'),
+      mirror.localOnlyBackups('F1'),
+    ]);
+    expect(fullReads).toBe(1); // concurrent initial reads coalesce
+    expect(first[0].attachments).toEqual([{ id: 'h1', name: 'page.png', mime: 'image/png' }]);
+    expect(second[0].attachments[0].dataUri).toBeUndefined();
+
+    // Repeated calls and getBackupMeta hit the in-memory metadata cache.
+    expect((await mirror.localOnlyBackups('F1'))[0].id).toBe(big.id);
+    expect((await mirror.getBackupMeta(big.id)).current.attachments[0].dataUri).toBeUndefined();
+    expect(fullReads).toBe(1);
+
+    // Full bytes remain intact in storage for getBackup.
+    expect((await mirror.getBackup(big.id)).current.attachments[0].dataUri).toBe('data:image/png;base64,AAAA');
+
+    // External writes via storage.local.set update the cache via onChanged.
+    const updated = withUpdatedBody(big, 'edited', big.attachments);
+    await chrome.storage.local.set({ [`note:${big.id}`]: { current: updated, previous: big, folderId: 'F2', localOnly: true } });
+    expect(await mirror.localOnlyBackups('F1')).toHaveLength(0);
+    expect((await mirror.localOnlyBackups('F2'))[0].body).toBe('edited');
+    expect((await mirror.getBackupMeta(big.id)).current.body).toBe('edited');
+
+    // Removing the note drops it from the cache.
+    await mirror.removeBackup(big.id);
+    expect(await mirror.localOnlyBackups('F2')).toHaveLength(0);
+    expect(await mirror.getBackupMeta(big.id)).toBeNull();
+  });
 });

@@ -65,12 +65,127 @@ describe('service worker handlers', () => {
     expect(children.some((c) => c.title === '📓 Notes')).toBe(true);
     expect(menus).toEqual([
       { id: 'owl-save-selection', title: 'Save selection to OWL-Note', contexts: ['selection'] },
+      { id: 'owl-append-selection', title: 'Append selection to current note', visible: false, contexts: ['selection'] },
       { id: 'owl-page-menu', title: 'OWL-Note', contexts: ['page'] },
       { id: 'owl-capture-smart-page', parentId: 'owl-page-menu', title: 'Rebuild LLM chat to OWL-Note', contexts: ['page'] },
+      { id: 'owl-append-smart-page', parentId: 'owl-page-menu', title: 'Append LLM chat to current note', visible: false, contexts: ['page'] },
       { id: 'owl-capture-full-page', parentId: 'owl-page-menu', title: 'Capture entire page to OWL-Note', contexts: ['page'] },
+      { id: 'owl-append-full-page', parentId: 'owl-page-menu', title: 'Append entire page to current note', visible: false, contexts: ['page'] },
       { id: 'owl-transcribe-page', parentId: 'owl-page-menu', title: 'Live Transcription save to OWL-Note', contexts: ['page'] },
       { id: 'owl-transcribe-video', title: 'Live Transcription save to OWL-Note', contexts: ['video'] },
     ]);
+  });
+
+  it('updates dynamic append menu labels when a capture target is set', async () => {
+    const updates = [];
+    chrome.contextMenus.update = async (id, props) => { updates.push([id, props]); };
+    await sw.syncCaptureTargetMenus({ id: 'n1', title: 'Project Research' });
+    expect(updates).toEqual([
+      ['owl-append-selection', { title: 'Append selection to “Project Research”', visible: true }],
+      ['owl-append-smart-page', { title: 'Append LLM chat to “Project Research”', visible: true }],
+      ['owl-append-full-page', { title: 'Append entire page to “Project Research”', visible: true }],
+    ]);
+  });
+
+  it('appends multiple full-page and selection captures into one note without creating new notes or stealing focus', async () => {
+    const root = await bm.ensureRoot();
+    const first = createNote({ title: 'Multi-Page Research', body: 'Start here.' });
+    const bookmarkId = await bm.createNote(root, first.title, await encode(first));
+    const { writeCaptureTarget } = await import('../src/lib/capture-target.js');
+    await writeCaptureTarget({ id: first.id, title: first.title, bookmarkId, localOnly: false, folderId: root });
+
+    const createdTabs = [];
+    chrome.tabs.create = async (opts) => { createdTabs.push(opts); };
+    const capturePageOne = async () => ({
+      dataUri: 'data:image/jpeg;base64,AQID', mime: 'image/jpeg', width: 1000, height: 2000, tiles: 2,
+    });
+    await sw.handleAppendFullPage(
+      { menuItemId: 'owl-append-full-page', pageUrl: 'https://example.com/page-1' },
+      { id: 10, windowId: 1, title: 'Page One', url: 'https://example.com/page-1' },
+      capturePageOne,
+    );
+    await sw.handleAppendSelection(
+      { menuItemId: 'owl-append-selection', selectionText: 'Key quote from page two', pageUrl: 'https://example.com/page-2' },
+      { id: 11, windowId: 1, title: 'Page Two', url: 'https://example.com/page-2' },
+    );
+
+    const notes = await bm.allNotes(root);
+    expect(notes).toHaveLength(1);
+    const updated = await decode(notes[0].payload);
+    expect(updated.id).toBe(first.id);
+    expect(updated.title).toBe('Multi-Page Research');
+    expect(updated.body).toContain('Start here.');
+    expect(updated.body).toContain('### Page One');
+    expect(updated.body).toContain('Source: <https://example.com/page-1>');
+    expect(updated.body).toContain('### Page Two');
+    expect(updated.body).toContain('> Key quote from page two');
+    expect(updated.attachments).toHaveLength(1);
+    expect(createdTabs).toEqual([]);
+    const sig = (await chrome.storage.local.get('owl:quickCapture'))['owl:quickCapture'];
+    expect(sig).toMatchObject({ id: first.id, openNote: false, appended: true });
+    expect(sig.editImage).toBeUndefined();
+  });
+
+  it('appends a smart page capture to a device-local note and clears stale targets when deleted', async () => {
+    const root = await bm.ensureRoot();
+    const { saveBackup } = await import('../src/lib/mirror.js');
+    const { readCaptureTarget, writeCaptureTarget } = await import('../src/lib/capture-target.js');
+    let seed = 1;
+    let filler = '';
+    for (let i = 0; i < 12000; i += 1) { seed = (seed * 1664525 + 1013904223) >>> 0; filler += String.fromCharCode(33 + (seed % 90)); }
+    const localNote = createNote({ title: 'Local Collector', body: `Initial.\n\n${filler}` });
+    await saveBackup(localNote, { folderId: root, localOnly: true });
+    await writeCaptureTarget({ id: localNote.id, title: localNote.title, bookmarkId: null, localOnly: true, folderId: root });
+
+    await sw.handleAppendSmartPage(
+      { menuItemId: 'owl-append-smart-page', pageUrl: 'https://chat.example/c/99' },
+      { id: 12, windowId: 1, title: 'Chat 99', url: 'https://chat.example/c/99' },
+      async () => ({ title: 'Chat 99', markdown: 'User: hi\n\nAssistant: hello', attachments: [] }),
+    );
+    const updated = (await getBackup(localNote.id)).current;
+    expect(updated.title).toBe('Local Collector');
+    expect(updated.body).toContain('Initial.');
+    expect(updated.body).toContain('### Chat 99');
+    expect(updated.body).toContain('User: hi');
+    expect((await bm.allNotes(root))).toHaveLength(0);
+
+    // A deleted target clears owl:captureTarget cleanly.
+    const { removeBackup } = await import('../src/lib/mirror.js');
+    await removeBackup(localNote.id);
+    const res = await sw.handleAppendSelection(
+      { menuItemId: 'owl-append-selection', selectionText: 'orphan quote', pageUrl: 'https://example.com/' },
+      { id: 13, windowId: 1, title: 'Orphan', url: 'https://example.com/' },
+    );
+    expect(res).toBeNull();
+    expect(await readCaptureTarget()).toBeNull();
+  });
+
+  it('serializes overlapping appends so neither capture overwrites the other', async () => {
+    const root = await bm.ensureRoot();
+    const base = createNote({ title: 'Batch', body: 'Header.' });
+    const bookmarkId = await bm.createNote(root, base.title, await encode(base));
+    const { writeCaptureTarget } = await import('../src/lib/capture-target.js');
+    await writeCaptureTarget({ id: base.id, title: base.title, bookmarkId, localOnly: false, folderId: root });
+
+    await Promise.all([
+      sw.handleAppendSelection(
+        { menuItemId: 'owl-append-selection', selectionText: 'Alpha', pageUrl: 'https://example.com/a' },
+        { id: 21, windowId: 1, title: 'Tab A', url: 'https://example.com/a' },
+      ),
+      sw.handleAppendSelection(
+        { menuItemId: 'owl-append-selection', selectionText: 'Beta', pageUrl: 'https://example.com/b' },
+        { id: 22, windowId: 1, title: 'Tab B', url: 'https://example.com/b' },
+      ),
+    ]);
+
+    const notes = await bm.allNotes(root);
+    expect(notes).toHaveLength(1);
+    const updated = await decode(notes[0].payload);
+    expect(updated.body).toContain('Header.');
+    expect(updated.body).toContain('### Tab A');
+    expect(updated.body).toContain('> Alpha');
+    expect(updated.body).toContain('### Tab B');
+    expect(updated.body).toContain('> Beta');
   });
 
   it('mirrors a note when its bookmark changes', async () => {

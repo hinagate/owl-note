@@ -1,6 +1,5 @@
 // Settings, opened from the gear at the end of the toolbar: how the app looks, which voice
-// reads a selection aloud under Phonetic Assistance, and which microphone hears the
-// reader say it back.
+// reads a selection aloud, and which microphone hears the reader say it back.
 //
 // The voices offered are the ones the browser lists: the computer's own, the browser's
 // online ones, and any that a voice add-on has installed. OWL-Note loads no voice itself.
@@ -132,7 +131,7 @@ export function showSettings({
   voiceTitle.textContent = 'Voice';
   const voiceIntro = document.createElement('p');
   voiceIntro.className = 'settings-hint';
-  voiceIntro.textContent = 'The voice that reads the words you select under Phonetic Assistance.';
+  voiceIntro.textContent = 'The voice that reads the words you select in the preview.';
   const rows = document.createElement('div');
   rows.className = 'settings-voices';
   const note = document.createElement('p');
@@ -248,7 +247,7 @@ export function showSettings({
   micTitle.textContent = 'Microphone';
   const micIntro = document.createElement('p');
   micIntro.className = 'settings-hint';
-  micIntro.textContent = 'The microphone that hears you when you say a selection yourself under Phonetic Assistance.';
+  micIntro.textContent = 'The microphone that hears you when you say a selection yourself.';
   const micRow = document.createElement('div');
   micRow.className = 'settings-voice-row';
   const micLabel = document.createElement('label');

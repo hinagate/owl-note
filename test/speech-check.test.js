@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { compareReadings, compareWords, spokenWords } from '../src/lib/speech-check.js';
+import { compareReadings, compareWords, isCommonHomophone, spokenWords } from '../src/lib/speech-check.js';
 
 const statuses = (result) => result.words.map((word) => `${word.text}:${word.status}${word.as ? `>${word.as}` : ''}`);
 
@@ -14,6 +14,17 @@ describe('spokenWords', () => {
 
   it('reads small numbers the way they are said', () => {
     expect(spokenWords('3 cats, 21 dogs').map((w) => w.key)).toEqual(['three', 'cats', 'twenty', 'one', 'dogs']);
+  });
+
+  it('expands thousands, decimals, ordinals, percentages, currency, and ampersands', () => {
+    expect(spokenWords('1,200').map((w) => w.key)).toEqual(['one', 'thousand', 'two', 'hundred']);
+    expect(spokenWords('2026').map((w) => w.key)).toEqual(['twenty', 'twenty', 'six']);
+    expect(spokenWords('$1200').map((w) => w.key)).toEqual(['one', 'thousand', 'two', 'hundred', 'dollars']);
+    expect(spokenWords('3.14').map((w) => w.key)).toEqual(['three', 'point', 'one', 'four']);
+    expect(spokenWords('21st').map((w) => w.key)).toEqual(['twenty', 'first']);
+    expect(spokenWords('50%').map((w) => w.key)).toEqual(['fifty', 'percent']);
+    expect(spokenWords('$5').map((w) => w.key)).toEqual(['five', 'dollars']);
+    expect(spokenWords('bread & butter').map((w) => w.key)).toEqual(['bread', 'and', 'butter']);
   });
 
   it('is empty for nothing', () => {
@@ -104,6 +115,35 @@ describe('compareWords', () => {
     expect(compareWords('hello there', '').heard).toBe(0);
     expect(compareWords('', 'hello').total).toBe(0);
   });
+
+  it('matches British and American spellings written by an en-US recogniser', () => {
+    const result = compareWords(
+      'practise your colour palette and recognise labelled programmes',
+      'practice your color palette and recognize labeled programs',
+    );
+    expect(result.heard).toBe(result.total);
+    expect(result.extra).toEqual([]);
+  });
+
+  it('does not equate distinct words that merely end in -our, -re, or -ise', () => {
+    expect(compareWords('tour here now', 'tor her now').heard).toBe(1);
+    expect(compareWords('wise promise', 'wize promize').heard).toBe(0);
+  });
+
+  it('matches alright with all right and ok with okay', () => {
+    expect(compareWords('alright, ok', 'all right okay').heard).toBe(2);
+    expect(compareWords('all right', 'alright').heard).toBe(2);
+  });
+
+  it('matches expanded numeric forms against spoken words', () => {
+    expect(compareWords('1,200 people paid $5 (50%) on the 21st', 'one thousand two hundred people paid five dollars fifty percent on the twenty first').heard).toBe(8);
+  });
+
+  it('provides common homophone fallback pairs', () => {
+    expect(isCommonHomophone('their', 'there')).toBe(true);
+    expect(isCommonHomophone('to', 'two')).toBe(true);
+    expect(isCommonHomophone('than', 'then')).toBe(false);
+  });
 });
 
 describe('compareReadings', () => {
@@ -134,5 +174,9 @@ describe('compareReadings', () => {
   it('marks a word different when only part of it was heard', () => {
     const result = compareReadings([{ text: '晴れ', reading: 'はれ' }], 'は');
     expect(result.words[0].status).toBe('different');
+  });
+
+  it('normalizes half-width katakana via NFKC', () => {
+    expect(compareReadings([{ text: 'コーヒー', reading: null }], 'ｺｰﾋｰ').heard).toBe(1);
   });
 });

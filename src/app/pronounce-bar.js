@@ -1,5 +1,5 @@
-// With Phonetic Assistance on, selecting a word in the preview offers to read it aloud: a
-// small bar beside the selection, with a speaker and a Slow switch.
+// Selecting a word in the preview offers to read it aloud (and practise saying it back),
+// whether or not Phonetic Assistance readings are showing.
 //
 // Speech comes from the browser's own speechSynthesis, which needs no permission and no
 // download. A voice on this computer keeps everything on the device. An online voice sends
@@ -13,7 +13,7 @@ import {
   MAX_PASSAGE_CHARS, MAX_PRACTICE_CHARS, MAX_SPOKEN_CHARS, createVoiceSource, languageName, rateFor, readVoiceChoices, selectionLanguage, spokenText,
   voiceProvider,
 } from '../lib/pronounce.js';
-import { compareReadings, compareWords } from '../lib/speech-check.js';
+import { compareReadings, compareWords, isCommonHomophone } from '../lib/speech-check.js';
 import { melodyOf, trackVoice } from '../lib/voice-melody.js';
 import {
   SPEECH_TAGS, decodeTake, installSpeech, readMicChoice, recogniseRecording, speechReadiness, startTake,
@@ -141,6 +141,7 @@ export function createPronounceBar({
   // function that cuts text into words with readings, which Japanese is compared by.
   readingOf = null,
   segmenter = null,
+  ensurePracticeLanguage = null,
   scope = globalThis,
 }) {
   if (!synth || !Utterance) return UNAVAILABLE;
@@ -153,6 +154,7 @@ export function createPronounceBar({
   let selection = null; // { text, lang } of what the bar is showing for
   let attempt = 0; // a newer click, or a closed bar, abandons whatever was waiting
   let current = null; // Chrome can drop an utterance nothing refers to, and its events with it
+  let speakingButton = null; // the speaker button or flagged word currently speaking
   let startTimer = null;
   let destroyed = false;
 
@@ -236,6 +238,10 @@ export function createPronounceBar({
   const stopWatching = () => {
     clearTimeout(startTimer);
     startTimer = null;
+    if (speakingButton) {
+      speakingButton.classList.remove('speaking');
+      speakingButton = null;
+    }
     if (!els) return;
     els.play.classList.remove('speaking', 'stoppable');
     labelPlay('Hear this');
@@ -257,8 +263,8 @@ export function createPronounceBar({
     return { voice, chosen: !!preferred && voice?.name === preferred };
   };
 
-  const speak = (voice, chosen = false) => {
-    const utterance = new Utterance(selection.text);
+  const speak = (voice, chosen = false, { text = selection.text, wordButton = null } = {}) => {
+    const utterance = new Utterance(text);
     utterance.voice = voice;
     utterance.lang = voice.lang;
     utterance.rate = rateFor(voice, els.slow.checked);
@@ -279,9 +285,11 @@ export function createPronounceBar({
     utterance.onstart = () => {
       clearTimeout(startTimer);
       if (!els) return;
-      els.play.classList.add('speaking');
+      const target = wordButton || els.play;
+      speakingButton = target;
+      target.classList.add('speaking');
       // A word is over before anyone could stop it. A passage is not.
-      if (isPassage(utterance.text)) {
+      if (!wordButton && isPassage(utterance.text)) {
         els.play.classList.add('stoppable');
         labelPlay('Stop');
       }
@@ -304,7 +312,7 @@ export function createPronounceBar({
     }, START_TIMEOUT_MS);
   };
 
-  const askForOnline = (voice, turn, chosen) => {
+  const askForOnline = (voice, turn, chosen, target = null) => {
     const provider = voiceProvider(voice);
     const who = provider ? `${provider}'s online voice` : 'your browser\'s online voice';
     const sentTo = provider || 'that voice service';
@@ -320,31 +328,19 @@ export function createPronounceBar({
           if (turn !== attempt) return;
           showNote('');
           els.online.hidden = false;
-          speak(voice, chosen);
+          speak(voice, chosen, target || undefined);
         },
       },
       { label: 'Not now', run: () => { attempt += 1; showNote(''); } },
     ]);
   };
 
-  const play = async () => {
-    // While a passage is being read, the same button stops it.
-    if (current && isPassage(current.text) && els.play.classList.contains('speaking')) {
-      stopSpeaking();
-      return;
-    }
-    // The voice and the microphone take turns: a take in progress is dropped, not kept
-    // with the voice recorded over it.
-    if (take) {
-      take.stop();
-      take = null;
-      labelMic('Say it yourself', false);
-      panel.clear();
-    }
+  const speakWithVoice = async (text, { wordButton = null } = {}) => {
     attempt += 1;
     const turn = attempt;
+    stopWatching();
     showNote('');
-    const { text, lang } = selection;
+    const { lang } = selection;
     if (text.length > MAX_PASSAGE_CHARS) {
       showNote(`This is too long to read in one go. Select up to ${MAX_PASSAGE_CHARS.toLocaleString('en-US')} characters.`);
       return;
@@ -362,12 +358,35 @@ export function createPronounceBar({
         + 'Select less, or choose a voice on this computer in Settings.');
       return;
     }
+    const target = wordButton ? { text, wordButton } : null;
     if (!voice.localService && !(await read(ONLINE_OK_KEY))) {
-      if (turn === attempt) askForOnline(voice, turn, chosen);
+      if (turn === attempt) askForOnline(voice, turn, chosen, target);
       return;
     }
     if (turn !== attempt) return;
-    speak(voice, chosen);
+    speak(voice, chosen, target || undefined);
+  };
+
+  const play = async () => {
+    // While a passage is being read, the same button stops it.
+    if (current && isPassage(current.text) && els.play.classList.contains('speaking')) {
+      stopSpeaking();
+      return;
+    }
+    // The voice and the microphone take turns: a take in progress is dropped, not kept
+    // with the voice recorded over it.
+    if (take) {
+      take.stop();
+      take = null;
+      labelMic('Say it yourself', false);
+      panel.clear();
+    }
+    await speakWithVoice(selection.text);
+  };
+
+  const hearWord = async (word, wordButton) => {
+    if (!selection || !word || take) return;
+    await speakWithVoice(word, { wordButton });
   };
 
   // --- Saying it back ----------------------------------------------------------------
@@ -377,12 +396,18 @@ export function createPronounceBar({
   const canPractise = (lang) => !!SPEECH_TAGS[lang] && !!scope.navigator?.mediaDevices?.getUserMedia
     && typeof scope.MediaRecorder === 'function';
 
-  const labelMic = (label, recording) => {
+  const labelMic = (label, recording, preparing = false) => {
     if (!els) return;
     els.mic.classList.toggle('recording', recording);
+    els.mic.classList.toggle('preparing', preparing);
     els.mic.title = label;
     els.mic.setAttribute('aria-label', label);
   };
+
+  // Stress marks and syllable dots can differ between a function word and a homophone
+  // (to /tu/ vs two /ˈtu/), so compare bare segments, falling back to common homophones
+  // when a reading is absent.
+  const bareIpa = (ipa) => String(ipa || '').replace(/[ˈˌ.]/g, '');
 
   // What was meant against what was heard, in the way each language can be compared.
   const compare = (text, heard, lang) => {
@@ -392,10 +417,15 @@ export function createPronounceBar({
       const kana = segment(heard).map((run) => run.reading || run.text).join('');
       return compareReadings(segment(text), kana);
     }
-    const same = readingOf
-      ? (a, b) => { const reading = readingOf(a); return !!reading && reading === readingOf(b); }
-      : undefined;
-    return compareWords(text, heard, same ? { same } : undefined);
+    const same = (a, b) => {
+      if (readingOf) {
+        const ra = bareIpa(readingOf(a));
+        const rb = bareIpa(readingOf(b));
+        if (ra && rb && ra === rb) return true;
+      }
+      return isCommonHomophone(a, b);
+    };
+    return compareWords(text, heard, { same });
   };
 
   // Whether the last take had its words checked. "Again" is the same take again, so a
@@ -415,11 +445,12 @@ export function createPronounceBar({
     showNote('');
     panel.clear();
 
-    let ready = 'skip';
-    if (recognise) {
-      ready = await speechReadiness(lang, scope);
-      if (turn !== attempt || !bar) return;
-    }
+    const [ready, microphone] = await Promise.all([
+      recognise ? speechReadiness(lang, scope) : 'skip',
+      readMicChoice(storage), // the one chosen in Settings, if any
+      recognise && ensurePracticeLanguage ? Promise.resolve(ensurePracticeLanguage(lang)).catch(() => {}) : null,
+    ]);
+    if (turn !== attempt || !bar) return;
     if (ready === 'downloadable') {
       showNote(`Checking what you say needs Chrome's ${languageName(lang)} speech pack on this computer. `
         + 'It is downloaded once, and what you say never leaves the device.', [
@@ -443,10 +474,8 @@ export function createPronounceBar({
       return;
     }
 
-    const microphone = await readMicChoice(storage); // the one chosen in Settings, if any
-    if (turn !== attempt || !bar) return;
-    labelMic('Stop', true);
-    panel.listening();
+    labelMic('Stop', false, true);
+    panel.preparing();
     place();
     const mine = startTake({
       lang,
@@ -454,7 +483,18 @@ export function createPronounceBar({
       recognise: ready === 'available',
       maxMs: takeLimitMs(text),
       quietMs: takeQuietMs(text),
-      onInterim: (heard) => { if (take === mine) panel?.listening(heard); },
+      onReady: () => {
+        if (take !== mine) return;
+        labelMic('Stop', true, false);
+        panel?.listening();
+        place();
+      },
+      onInterim: (heard) => {
+        if (take !== mine) return;
+        labelMic('Stop', true, false);
+        panel?.listening(heard);
+        place();
+      },
       scope,
     });
     take = mine;
@@ -560,7 +600,10 @@ export function createPronounceBar({
     micButton.hidden = true; // shown once the selection's language is known to be one that can be checked
     micButton.addEventListener('click', () => practise());
 
-    panel = createPracticePanel({ onAgain: () => practise({ recognise: lastChecked }) });
+    panel = createPracticePanel({
+      onAgain: () => practise({ recognise: lastChecked }),
+      onHearWord: hearWord,
+    });
 
     bar.append(playButton, micButton, slowLabel, online, note, panel.el);
     els = { play: playButton, mic: micButton, slow, online, note };

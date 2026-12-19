@@ -15,4 +15,11 @@ describe('base64url', () => {
     expect(s.includes('+')).toBe(false);
     expect(s.includes('/')).toBe(false);
   });
+
+  it('round-trips payloads larger than one chunk', () => {
+    const bytes = new Uint8Array(0x8000 * 2 + 17);
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = i % 256;
+    const s = bytesToBase64url(bytes);
+    expect(Array.from(base64urlToBytes(s))).toEqual(Array.from(bytes));
+  });
 });

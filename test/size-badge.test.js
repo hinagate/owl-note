@@ -62,4 +62,11 @@ describe('the live size meter', () => {
     expect(badge.textContent).toBe('8.8 / 8 KB');
     expect(badge.classList.contains('over')).toBe(true);
   });
+
+  it('shows >8 KB without warning when a gigantic local note skipped full encoding', async () => {
+    const badge = await badgeFor({ ...base, bytes: 2_000_000, approx: true, usesDrive: false });
+    expect(badge.textContent).toBe('>8 KB');
+    expect(badge.classList.contains('over')).toBe(true);
+    expect(badge.classList.contains('warn')).toBe(false);
+  });
 });

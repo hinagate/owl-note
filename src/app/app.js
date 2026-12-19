@@ -43,9 +43,13 @@ import { buildOwlNotePackage, parseOwlNotePackage, owlNoteFilename } from '../li
 import { buildNotePdf, notePdfFilename, verifiedPdfBytes, verifiedPdfFile } from '../lib/note-pdf.js';
 import * as driveClient from '../lib/drive/client.js';
 import { retryPendingDriveCleanup } from '../lib/drive-gc.js';
-import { ensureTable, lookup as lookupReading } from '../lib/phonetics.js';
+import { ensureTable } from '../lib/phonetics.js';
+import { readEnglish } from '../lib/english-forms.js';
 import { makeSegmenter, detectHanScript, hasHan, hasLatin } from '../lib/segment.js';
 import { normalizeZoom, DEFAULT_ZOOM } from './preview-zoom.js';
+import {
+  FLUSH_OPEN_NOTE_MESSAGE, readCaptureTarget, shortTargetTitle, writeCaptureTarget,
+} from '../lib/capture-target.js';
 import SparkMD5 from 'spark-md5';
 import { showShareLinkDialog } from './share-link-dialog.js';
 import { showSettings } from './settings-panel.js';
@@ -72,23 +76,40 @@ export async function measuredBytes(note, driveEnabled = null) {
   return urlByteLength(await encode(toSave));
 }
 
+// Above this raw inline size (without Drive offload), the note is over a hundred times
+// the 8 KB bookmark cap; skip double-deflate + AES-GCM encoding in the live size meter
+// so opening or switching away from a large full-page capture stays instant.
+const SKIP_ENCODE_BYTES = 1024 * 1024;
+
 // Measure what this note will actually cost in its bookmark URL — the same
 // compressed bytes the save path caps — so the editor can show it live.
 async function measureNoteSize({ title, body, attachments = [] }) {
+  // Exactly the condition behind the note list's Drive chip, so the badge and the chip
+  // can never disagree: this note keeps its body and/or its attachments in Drive, and a
+  // byte count of the bookmark payload would not describe it. Skip encoding altogether —
+  // the badge shows "Syncs with Drive" and ignores bytes.
+  const usesDrive = !!(ui.current && ui.current._driveBody)
+    || (attachments || []).some((a) => a.driveFileId);
+  if (usesDrive) {
+    return { bytes: 0, warn: WARN_URL_BYTES, max: MAX_URL_BYTES, usesDrive: true };
+  }
   const driveEnabled = !!(await chrome.storage.local.get('drive:enabled'))['drive:enabled'];
+  if (!driveEnabled) {
+    const rawBytes = String(title || '').length
+      + String(body || '').length
+      + (attachments || []).reduce((sum, a) => sum + String(a?.dataUri || '').length, 0);
+    if (rawBytes >= SKIP_ENCODE_BYTES) {
+      return { bytes: rawBytes, approx: true, warn: WARN_URL_BYTES, max: MAX_URL_BYTES, usesDrive: false };
+    }
+  }
   const note = ui.current && ui.activeBookmarkId
     ? withUpdatedContent(ui.current, { title, body, attachments })
     : createNote({ title, body, attachments });
-  // Exactly the condition behind the note list's Drive chip, so the badge and the chip
-  // can never disagree: this note keeps its body and/or its attachments in Drive, and a
-  // byte count of the bookmark payload would not describe it.
-  const usesDrive = !!(ui.current && ui.current._driveBody)
-    || (attachments || []).some((a) => a.driveFileId);
   return {
     bytes: await measuredBytes(note, driveEnabled),
     warn: WARN_URL_BYTES,
     max: MAX_URL_BYTES,
-    usesDrive,
+    usesDrive: false,
   };
 }
 
@@ -632,6 +653,20 @@ function phoneticsSegmenter(text) {
   const { en, ja, yue } = ui.phoneticsTables;
   if (!en && !ja && !yue) return null;
   return makeSegmenter({ ipa: en, kana: ja, jyutping: yue, script: detectHanScript(text) });
+}
+
+// Speaking practice needs reading tables even when ruby annotations are off: English
+// uses the IPA dictionary for homophones, and Japanese compares words by kana reading.
+async function loadPracticeTable(lang) {
+  if (lang !== 'en' && lang !== 'ja') return;
+  if (ui.phoneticsTables[lang]) return;
+  try { ui.phoneticsTables[lang] = await ensureTable(tableUrl(lang)); } catch { /* best-effort; offline still records */ }
+}
+
+function practiceSegmenter() {
+  const { en, ja, yue } = ui.phoneticsTables;
+  if (!ja) return null;
+  return makeSegmenter({ ipa: en, kana: ja, jyutping: yue, script: 'ja' });
 }
 
 // ── Preview zoom ────────────────────────────────────────────────────────────────
@@ -1376,7 +1411,7 @@ export async function loadNotes(folderId) {
       // note is fully searchable here; other devices fall back to the synced preview.
       let body = note.body;
       if (note._driveBody) {
-        const backup = await mirror.getBackup(note.id);
+        const backup = await mirror.getBackupMeta(note.id);
         body = (backup && backup.current && backup.current.body !== undefined && backup.current.hash === note.hash)
           ? backup.current.body
           : (note.preview || '');
@@ -1764,8 +1799,102 @@ function wireLiveRefresh() {
 // Reveal a note created by either context-menu command. Selection captures retain the
 // non-disruptive list-only behavior. A full-page capture carries openNote:true: flush the
 // current editor first, then open the exact captured note instead of merely showing it.
+let lastCaptureTargetSig = null;
+function syncCaptureTarget(target) {
+  const next = target && target.id ? {
+    id: target.id,
+    title: String(target.title ?? '').replace(/\s+/g, ' ').trim() || 'Untitled',
+    bookmarkId: target.bookmarkId || null,
+    localOnly: !!target.localOnly,
+    folderId: target.folderId || null,
+  } : null;
+  const sig = next
+    ? `${next.id}|${next.title}|${next.bookmarkId || ''}|${next.localOnly ? 1 : 0}|${next.folderId || ''}`
+    : '';
+  if (sig === lastCaptureTargetSig) return;
+  lastCaptureTargetSig = sig;
+  writeCaptureTarget(next).catch(() => {});
+}
+
+async function clearCaptureTargetIfMatches(noteId) {
+  if (!noteId) return;
+  const current = await readCaptureTarget();
+  if (current?.id === noteId) {
+    lastCaptureTargetSig = '';
+    await writeCaptureTarget(null);
+  }
+}
+
+async function applyAppendedCapture(capture) {
+  await refreshNoteList();
+  if (ui.current?.id === capture.id) {
+    const listed = (ui.notes || []).find((note) => note.id === capture.id);
+    let fresh = null;
+    let nextBookmarkId = ui.activeBookmarkId;
+    let nextLocalId = ui.activeLocalId;
+    let nextLocalFolderId = ui.activeLocalFolderId;
+    if (listed?.localOnly) {
+      const backup = await mirror.getBackup(listed.id);
+      if (backup?.current) {
+        fresh = backup.current;
+        nextBookmarkId = null;
+        nextLocalId = listed.id;
+        nextLocalFolderId = backup.folderId ?? nextLocalFolderId ?? null;
+      }
+    } else if (listed?.bookmarkId) {
+      fresh = await resolveNote(listed);
+      nextBookmarkId = listed.bookmarkId;
+      nextLocalId = null;
+    } else {
+      const backup = await mirror.getBackup(capture.id);
+      if (backup?.localOnly && backup.current) {
+        fresh = backup.current;
+        nextBookmarkId = null;
+        nextLocalId = capture.id;
+        nextLocalFolderId = backup.folderId ?? nextLocalFolderId ?? null;
+      } else if (ui.activeBookmarkId) {
+        try {
+          const payload = await bm.payloadAt(ui.activeBookmarkId);
+          if (payload) {
+            const decoded = await decode(payload);
+            if (decoded?.id === capture.id) {
+              fresh = await resolveNote({
+                ...decoded,
+                bookmarkId: ui.activeBookmarkId,
+                folderId: ui.current.folderId,
+                dateAdded: ui.current.dateAdded,
+              });
+            }
+          }
+        } catch { /* best-effort */ }
+      }
+    }
+    if (fresh && !(fresh._driveBody && fresh.hash && contentHash(fresh.body) !== fresh.hash)
+      && ui.current?.id === capture.id
+      && (fresh.body !== ui.current.body || fresh.title !== ui.current.title || fresh.hash !== ui.current.hash)) {
+      const adopt = () => {
+        ui.activeBookmarkId = nextBookmarkId;
+        ui.activeLocalId = nextLocalId;
+        ui.activeLocalFolderId = nextLocalFolderId;
+        adoptRemoteNote(fresh, { discard: true });
+      };
+      if (ui.editor?.isDirty?.() || ui.editor?.isBusy?.()) {
+        ui.editor.notifyRemoteChange?.({ onReload: () => reloadRemoteNote(fresh) });
+      } else {
+        adopt();
+      }
+    }
+  }
+  await rebuildAskIndex().catch(() => {});
+  toast(`Appended to “${shortTargetTitle(capture.title || ui.current?.title)}”`);
+}
+
 async function revealQuickCapture(capture) {
   if (!ui.rootId || !capture?.id) return; // not booted (or malformed signal)
+  if (capture.appended === true) {
+    await applyAppendedCapture(capture);
+    return;
+  }
   const openCapturedNote = capture.openNote === true;
 
   // Opening another note destroys the current editor and cancels its debounce timer.
@@ -1852,6 +1981,16 @@ async function wireQuickCapture() {
     if (area === 'local' && value) {
       enqueueQuickCapture(value).catch((e) => console.warn('quick-capture reveal failed', e));
     }
+  });
+  c?.runtime?.onMessage?.addListener?.((message, _sender, sendResponse) => {
+    if (message?.type !== FLUSH_OPEN_NOTE_MESSAGE) return undefined;
+    if (!ui.current || ui.current.id !== message.noteId || !ui.editor?.flush) {
+      sendResponse?.({ flushed: false });
+      return undefined;
+    }
+    Promise.resolve(ui.editor.flush())
+      .then(() => sendResponse?.({ flushed: true }), () => sendResponse?.({ flushed: false }));
+    return true;
   });
   try {
     const pending = (await c.storage.local.get(QUICK_CAPTURE_KEY))[QUICK_CAPTURE_KEY];
@@ -2048,6 +2187,17 @@ function renderCurrentEditor(opts = {}) {
   const isCurrent = () => ui.session === session;
   let editor = null;
   const isOnScreen = () => isCurrent() && (editor === null || ui.editor === editor);
+  const canAppendHere = !inTrash && !isLocked && !previewOnly && !ui.isNew && !!ui.current?.id
+    && !!(ui.activeBookmarkId || ui.activeLocalId);
+  if (canAppendHere) {
+    syncCaptureTarget({
+      id: ui.current.id,
+      title: ui.current.title,
+      bookmarkId: ui.activeBookmarkId,
+      localOnly: !!ui.activeLocalId,
+      folderId: noteFolderId,
+    });
+  }
 
   async function saveInto({ title, body, attachments }, { auto = false } = {}) {
     const existing = session.note && (session.bookmarkId || session.localId);
@@ -2072,6 +2222,15 @@ function renderCurrentEditor(opts = {}) {
       ui.activeLocalId = session.localId;
       ui.activeLocalFolderId = session.localFolderId;
       ui.isNew = false;
+      if (!inTrash && !isLocked && !previewOnly) {
+        syncCaptureTarget({
+          id: savedNote.id,
+          title: savedNote.title,
+          bookmarkId: session.bookmarkId,
+          localOnly: !!session.localId,
+          folderId: folder,
+        });
+      }
     }
     // Keep the ask index in sync with this save. Synchronous in-memory op — do NOT
     // await it. upsertNote replaces the note's stale chunks when its content hash
@@ -2187,7 +2346,9 @@ function renderCurrentEditor(opts = {}) {
       enabled: ui.phonetics,
       busy: ui.phoneticsBusy,
       segmenter: () => phoneticsSegmenter(ui.current ? ui.current.body : ''),
-      readingOf: (word) => lookupReading(ui.phoneticsTables.en, word),
+      practiceSegmenter,
+      ensurePracticeLanguage: loadPracticeTable,
+      readingOf: (word) => readEnglish(ui.phoneticsTables.en, word),
       onToggle: togglePhonetics,
     },
     previewZoom: { value: ui.previewZoom, onChange: savePreviewZoom },
@@ -2248,9 +2409,11 @@ async function deleteOpenNote({ ask = true } = {}) {
   } else if (ask && !confirm('Discard this unsaved note?')) {
     return;
   }
+  const deletedId = ui.current.id;
   ui.current = null;
   ui.activeBookmarkId = null;
   ui.activeLocalId = null;
+  if (saved) clearCaptureTargetIfMatches(deletedId).catch(() => {});
   // Nothing still pending in the old editor — an image that finishes loading, say — may
   // save the note again: that would create a discarded draft or pull a note out of Trash.
   renderCurrentEditor({ discardEdits: true });
@@ -2458,7 +2621,9 @@ export async function togglePin(handle) {
   if (!note || note.locked) return;
   // Strip device-local UI fields so they are not baked into the synced note payload;
   // loadNotes re-attaches bookmarkId/folderId on read.
-  const { bookmarkId, folderId, localOnly, draft, ...clean } = note;
+  // localOnlyBackups strips attachment data URIs, so read the full copy before saving a pin.
+  const full = note.localOnly ? ((await mirror.getBackup(note.id))?.current || note) : note;
+  const { bookmarkId, folderId, localOnly, draft, ...clean } = { ...note, ...full };
   const updated = withPinned(clean, !note.pinned);
   const folder = folderId ?? ui.activeFolder;
   const res = await saveNote(updated, folder, bookmarkId ?? undefined);

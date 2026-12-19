@@ -1,5 +1,5 @@
 // src/background/service-worker.js
-import { ensureRoot, isNoteUrl, payloadFromUrl, listNotebooks, createNotebook } from '../lib/bookmarks.js';
+import { ensureRoot, isNoteUrl, payloadAt, payloadFromUrl, listNotebooks, createNotebook } from '../lib/bookmarks.js';
 import {
   startSession, appendCues, getSession, getSessionMeta, getSessionTail, patchSession,
   stopSession, clearSession, isSilent,
@@ -21,10 +21,18 @@ import { contentHash, createNote } from '../lib/note.js';
 import { saveNote } from '../lib/save-note.js';
 import { buildQuickNote } from '../lib/quick-note.js';
 import { withKeepAlive } from '../lib/keepalive.js';
+import * as noteDrive from '../lib/note-drive.js';
+import {
+  CAPTURE_TARGET_KEY, FLUSH_OPEN_NOTE_MESSAGE, appendSectionToNote, buildAppendedSection,
+  readCaptureTarget, shortTargetTitle, writeCaptureTarget,
+} from '../lib/capture-target.js';
 
 const SAVE_SELECTION_ID = 'owl-save-selection';
+const APPEND_SELECTION_ID = 'owl-append-selection';
 const CAPTURE_FULL_PAGE_ID = 'owl-capture-full-page';
+const APPEND_FULL_PAGE_ID = 'owl-append-full-page';
 const CAPTURE_SMART_PAGE_ID = 'owl-capture-smart-page';
+const APPEND_SMART_PAGE_ID = 'owl-append-smart-page';
 const TRANSCRIBE_ID = 'owl-transcribe-video';
 const TRANSCRIBE_PAGE_ID = 'owl-transcribe-page';
 const PAGE_MENU_ID = 'owl-page-menu';
@@ -54,21 +62,52 @@ let badgeTurn = 0;
 // jumps to All notes (root) so the new note shows on top. Carries {id, at} — a fresh
 // timestamp each time so back-to-back captures always register as a change.
 const QUICK_CAPTURE_KEY = 'owl:quickCapture';
+let appendQueue = Promise.resolve();
+
+function captureTargetMenuSpecs(target) {
+  if (target) {
+    const label = shortTargetTitle(target.title);
+    return {
+      [APPEND_SELECTION_ID]: { title: `Append selection to “${label}”`, visible: true },
+      [APPEND_SMART_PAGE_ID]: { title: `Append LLM chat to “${label}”`, visible: true },
+      [APPEND_FULL_PAGE_ID]: { title: `Append entire page to “${label}”`, visible: true },
+    };
+  }
+  return {
+    [APPEND_SELECTION_ID]: { title: 'Append selection to current note', visible: false },
+    [APPEND_SMART_PAGE_ID]: { title: 'Append LLM chat to current note', visible: false },
+    [APPEND_FULL_PAGE_ID]: { title: 'Append entire page to current note', visible: false },
+  };
+}
+
+export async function syncCaptureTargetMenus(targetArg) {
+  if (!chrome.contextMenus?.update) return;
+  const target = targetArg === undefined ? await readCaptureTarget() : targetArg;
+  const specs = captureTargetMenuSpecs(target);
+  for (const [id, props] of Object.entries(specs)) {
+    try { await chrome.contextMenus.update(id, props); } catch { /* menu not registered yet */ }
+  }
+}
 
 export async function handleInstalled() {
   await ensureRoot();
   // create() refuses an id that already exists, which could leave an update with the
   // previous version's menu.
   await chrome.contextMenus?.removeAll?.();
+  const target = await readCaptureTarget();
+  const appendSpecs = captureTargetMenuSpecs(target);
   // These commands are explicit gestures and therefore grant temporary activeTab.
   chrome.contextMenus?.create({ id: SAVE_SELECTION_ID, title: 'Save selection to OWL-Note', contexts: ['selection'] });
+  chrome.contextMenus?.create({ id: APPEND_SELECTION_ID, ...appendSpecs[APPEND_SELECTION_ID], contexts: ['selection'] });
   // When several of an extension's items apply, Chrome files them under a submenu titled
   // with the full store name, which is too long for a right-click menu. Our own single
   // parent keeps that label short. Transcribe is the only item that applies on a video,
   // so it stays one click away there.
   chrome.contextMenus?.create({ id: PAGE_MENU_ID, title: 'OWL-Note', contexts: ['page'] });
   chrome.contextMenus?.create({ id: CAPTURE_SMART_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Rebuild LLM chat to OWL-Note', contexts: ['page'] });
+  chrome.contextMenus?.create({ id: APPEND_SMART_PAGE_ID, parentId: PAGE_MENU_ID, ...appendSpecs[APPEND_SMART_PAGE_ID], contexts: ['page'] });
   chrome.contextMenus?.create({ id: CAPTURE_FULL_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Capture entire page to OWL-Note', contexts: ['page'] });
+  chrome.contextMenus?.create({ id: APPEND_FULL_PAGE_ID, parentId: PAGE_MENU_ID, ...appendSpecs[APPEND_FULL_PAGE_ID], contexts: ['page'] });
   chrome.contextMenus?.create({ id: TRANSCRIBE_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Live Transcription save to OWL-Note', contexts: ['page'] });
   chrome.contextMenus?.create({ id: TRANSCRIBE_ID, title: 'Live Transcription save to OWL-Note', contexts: ['video'] });
 }
@@ -147,12 +186,88 @@ function markdownAlt(value) {
   return cleanCaptureTitle(value).replace(/[\\\[\]]/g, '\\$&');
 }
 
-async function signalQuickCapture(note, { openNote = false, editImage = null } = {}) {
+async function signalQuickCapture(note, { openNote = false, editImage = null, appended = false } = {}) {
   try {
     await chrome.storage?.local?.set?.({
-      [QUICK_CAPTURE_KEY]: { id: note.id, at: Date.now(), openNote, ...(editImage ? { editImage } : {}) },
+      [QUICK_CAPTURE_KEY]: {
+        id: note.id,
+        at: Date.now(),
+        openNote,
+        ...(editImage ? { editImage } : {}),
+        ...(appended ? { appended: true, title: note.title || '' } : {}),
+      },
     });
   } catch { /* best-effort */ }
+}
+
+async function requestFlushOpenNote(noteId) {
+  if (!chrome.runtime?.sendMessage || !noteId) return;
+  let timer = null;
+  try {
+    const send = Promise.resolve(chrome.runtime.sendMessage({ type: FLUSH_OPEN_NOTE_MESSAGE, noteId }));
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, 1000); });
+    await Promise.race([send.catch(() => {}), timeout]);
+  } catch {
+    /* no app tab listening */
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function loadTargetNote(target, root) {
+  if (target.bookmarkId) {
+    const payload = await payloadAt(target.bookmarkId);
+    if (payload) {
+      const decoded = await decode(payload);
+      if (decoded?.id === target.id) {
+        let note = decoded;
+        if (decoded._driveBody && decoded.body === undefined) {
+          const backup = await getBackup(decoded.id);
+          if (backup?.current?.body !== undefined && backup.current.hash === decoded.hash) {
+            note = { ...backup.current, _driveBody: decoded._driveBody };
+          } else {
+            const full = await decode(await noteDrive.loadNoteBody(decoded._driveBody));
+            note = { ...full, _driveBody: decoded._driveBody };
+          }
+        }
+        const [node] = await chrome.bookmarks.get(target.bookmarkId).catch(() => []);
+        return { note, bookmarkId: target.bookmarkId, folderId: node?.parentId || target.folderId || root };
+      }
+    }
+  }
+  const backup = await getBackup(target.id);
+  if (backup?.localOnly && backup.current) {
+    return { note: backup.current, bookmarkId: null, folderId: backup.folderId || target.folderId || root };
+  }
+  await writeCaptureTarget(null);
+  throw new Error('The target note was deleted — open another note in OWL-Note');
+}
+
+function appendToTargetNote(payload, noteCreated) {
+  const run = appendQueue.catch(() => {}).then(async () => {
+    const target = await readCaptureTarget();
+    if (!target) throw new Error('Open a note in OWL-Note first to append captures');
+    await requestFlushOpenNote(target.id);
+    const root = await ensureRoot();
+    const { note: existing, bookmarkId, folderId } = await loadTargetNote(target, root);
+    if (existing.locked) throw new Error('Cannot append to a locked note');
+    const updated = appendSectionToNote(existing, payload.section, payload.attachments);
+    await noteCreated(updated.id);
+    const saved = await saveNote(updated, folderId, bookmarkId || undefined);
+    await writeCaptureTarget({
+      id: saved.note.id,
+      title: saved.note.title,
+      bookmarkId: saved.bookmarkId || null,
+      localOnly: !saved.bookmarkId,
+      folderId,
+    });
+    // Keep the user on the browser tab so multiple pages can be appended in a row.
+    await signalQuickCapture(saved.note, { openNote: false, appended: true });
+    await flashSaved(`OWL-Note — appended to “${shortTargetTitle(saved.note.title)}”`);
+    return { note: saved.note, saved };
+  });
+  appendQueue = run.catch(() => {});
+  return run;
 }
 
 async function showCaptureProgress({ completed = 0, total = 1 } = {}) {
@@ -334,6 +449,96 @@ async function saveSmartPageCapture(info, tab, capture, noteCreated) {
     return { note, saved, converted };
   } catch (error) {
     console.warn('[owl-note] Smart page capture failed:', error);
+    await flashCaptureError(error);
+    return null;
+  }
+}
+
+export async function handleAppendSelection(info, tab, capture = captureRichSelection) {
+  if (info?.menuItemId !== APPEND_SELECTION_ID) return null;
+  return trackCapture((noteCreated) => appendSelectionCapture(info, tab, capture, noteCreated));
+}
+
+async function appendSelectionCapture(info, tab, capture, noteCreated) {
+  try {
+    const selection = (info.selectionText || '').trim();
+    const url = info.pageUrl || (tab && tab.url) || '';
+    const title = (tab && tab.title) || '';
+    const rich = await capture(info, tab);
+    if (!selection && !rich?.markdown?.trim()) {
+      await clearCaptureBadge();
+      return null;
+    }
+    await showCaptureSaving();
+    const section = buildAppendedSection({
+      title: rich?.title || title,
+      url,
+      selection,
+      selectionMarkdown: rich?.markdown || '',
+    });
+    return await appendToTargetNote({ section, attachments: rich?.attachments || [] }, noteCreated);
+  } catch (error) {
+    console.warn('[owl-note] Appending selection failed:', error);
+    await flashCaptureError(error);
+    return null;
+  }
+}
+
+export async function handleAppendFullPage(info, tab, capture = captureFullPage) {
+  if (info?.menuItemId !== APPEND_FULL_PAGE_ID) return null;
+  return trackCapture((noteCreated) => appendFullPageCapture(info, tab, capture, noteCreated));
+}
+
+async function appendFullPageCapture(info, tab, capture, noteCreated) {
+  try {
+    await showCaptureProgress({ completed: 0, total: 1 });
+    const captured = await capture(tab, { onProgress: showCaptureProgress });
+    if (!captured?.dataUri) throw new Error('The browser returned an empty capture');
+    await showCaptureSaving();
+
+    const title = cleanCaptureTitle(tab?.title);
+    const id = contentHash(captured.dataUri);
+    const attachment = {
+      id,
+      name: captureFilename(title),
+      mime: captured.mime || 'image/jpeg',
+      dataUri: captured.dataUri,
+      width: captured.width,
+      height: captured.height,
+    };
+    const section = buildAppendedSection({
+      title,
+      url: info.pageUrl || tab?.url || '',
+      selectionMarkdown: `![${markdownAlt(title)}](owl-img:${id})`,
+    });
+    return await appendToTargetNote({ section, attachments: [attachment] }, noteCreated);
+  } catch (error) {
+    console.warn('[owl-note] Appending full-page capture failed:', error);
+    await flashCaptureError(error);
+    return null;
+  }
+}
+
+export async function handleAppendSmartPage(info, tab, capture = captureSmartPage) {
+  if (info?.menuItemId !== APPEND_SMART_PAGE_ID) return null;
+  return trackCapture((noteCreated) => appendSmartPageCapture(info, tab, capture, noteCreated));
+}
+
+async function appendSmartPageCapture(info, tab, capture, noteCreated) {
+  try {
+    await showCaptureProgress({ completed: 0, total: 1 });
+    const converted = await capture(tab, { onProgress: showCaptureProgress });
+    if (!converted?.markdown) throw new Error('The page did not contain readable content');
+    await showCaptureSaving();
+
+    const section = buildAppendedSection({
+      title: cleanCaptureTitle(converted.title || tab?.title),
+      url: info.pageUrl || tab?.url || '',
+      selectionMarkdown: converted.markdown,
+    });
+    return await appendToTargetNote({ section, attachments: converted.attachments || [] }, noteCreated);
+  } catch (error) {
+    console.warn('[owl-note] Appending smart page capture failed:', error);
     await flashCaptureError(error);
     return null;
   }
@@ -972,8 +1177,11 @@ export function handleCaptureMessage(message) {
 export function handleContextMenuClick(info, tab) {
   if (info?.menuItemId === TRANSCRIBE_ID || info?.menuItemId === TRANSCRIBE_PAGE_ID) return handleTranscribe(info, tab);
   if (info?.menuItemId === SAVE_SELECTION_ID) return handleSaveSelection(info, tab);
+  if (info?.menuItemId === APPEND_SELECTION_ID) return handleAppendSelection(info, tab);
   if (info?.menuItemId === CAPTURE_FULL_PAGE_ID) return handleCaptureFullPage(info, tab);
+  if (info?.menuItemId === APPEND_FULL_PAGE_ID) return handleAppendFullPage(info, tab);
   if (info?.menuItemId === CAPTURE_SMART_PAGE_ID) return handleCaptureSmartPage(info, tab);
+  if (info?.menuItemId === APPEND_SMART_PAGE_ID) return handleAppendSmartPage(info, tab);
   return undefined;
 }
 
@@ -1089,12 +1297,12 @@ export function handleRuntimeMessage(message, sender, sendResponse) {
 }
 
 // Brief ✓ on the toolbar icon as save confirmation (best-effort; no extra permission).
-async function flashSaved() {
+async function flashSaved(title = 'Open OWL-Note') {
   const turn = ++badgeTurn;
   try {
     await chrome.action?.setBadgeText?.({ text: '✓' });
     await chrome.action?.setBadgeBackgroundColor?.({ color: '#2e7d32' });
-    await chrome.action?.setTitle?.({ title: 'Open OWL-Note' });
+    await chrome.action?.setTitle?.({ title });
     setTimeout(() => { if (turn === badgeTurn) chrome.action?.setBadgeText?.({ text: '' }); }, 2000);
   } catch { /* badge is cosmetic */ }
 }
@@ -1136,10 +1344,16 @@ export function wireEvents() {
   c?.bookmarks?.onCreated?.addListener((id, node) => handleBookmarkChanged(id, { url: node.url }));
   c?.tabs?.onUpdated?.addListener(handleTranscribeTabUpdated);
   c?.tabs?.onRemoved?.addListener((tabId) => handleTabClosed(tabId));
+  c?.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && CAPTURE_TARGET_KEY in (changes || {})) {
+      syncCaptureTargetMenus(changes[CAPTURE_TARGET_KEY]?.newValue || null).catch(() => {});
+    }
+  });
   // The worker wakes on every message, so this is checked often enough to catch a
   // session whose tab was left playing silence.
   finalizeIfSilent().catch(() => {});
   clearInterruptedCaptures().catch(() => {});
+  syncCaptureTargetMenus().catch(() => {});
 }
 
 // Register on load (no-op in environments where chrome is not yet defined).
