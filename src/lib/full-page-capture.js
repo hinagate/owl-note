@@ -193,10 +193,22 @@ export function scrollPageForCapture(x, y, firstTile) {
     globalThis.scrollTo(x, y);
   }
   return new Promise((resolve) => {
-    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
       resolve(state.nestedScroller
         ? { x: state.scrollTarget.scrollLeft, y: state.scrollTarget.scrollTop }
         : { x: scrollX, y: scrollY });
+    };
+    const fallback = setTimeout(finish, 260);
+    if (document.hidden) {
+      setTimeout(() => { clearTimeout(fallback); finish(); }, 120);
+      return;
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
+      clearTimeout(fallback);
+      finish();
     }, 120)));
   });
 }

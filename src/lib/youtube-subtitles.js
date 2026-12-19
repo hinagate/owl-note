@@ -41,20 +41,26 @@ export async function youtubeSubtitleInfo(waitMs = 6000) {
     }
   });
   observer.observe({ type: 'resource', buffered: true });
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  const button = document.querySelector('.ytp-subtitles-button');
-  const isOn = () => button?.getAttribute('aria-pressed') === 'true';
-  const wasOn = isOn();
-  if (!seen.length && button) {
-    // Off: switch on, and the player asks. Already on but not asked yet — a video
-    // paused before it started — takes off and on again.
-    if (wasOn) button.click();
-    button.click();
+  let button = null;
+  let wasOn = false;
+  let isOn = () => false;
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    button = document.querySelector('.ytp-subtitles-button');
+    isOn = () => button?.getAttribute('aria-pressed') === 'true';
+    wasOn = isOn();
+    if (!seen.length && button) {
+      // Off: switch on, and the player asks. Already on but not asked yet — a video
+      // paused before it started — takes off and on again.
+      if (wasOn) button.click();
+      button.click();
+    }
+    const deadline = Date.now() + waitMs;
+    while (!seen.length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 150));
+  } finally {
+    observer.disconnect();
+    if (button && isOn() !== wasOn) button.click();
   }
-  const deadline = Date.now() + waitMs;
-  while (!seen.length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 150));
-  observer.disconnect();
-  if (button && isOn() !== wasOn) button.click();
   info.playerUrl = seen[seen.length - 1] || '';
   return info;
 }
@@ -114,9 +120,9 @@ const TRACK_PARAMS = new Set(['v', 'lang', 'kind', 'name', 'tlang', 'fmt']);
  * player request to borrow from, the track's URL goes as it is — YouTube still
  * answers it for some sessions (measured: a signed-in one sent no token at all).
  */
-export function subtitleFetchUrl(trackUrl, playerUrl, translateTo = '') {
-  const url = new URL(trackUrl, 'https://www.youtube.com');
-  const borrowed = playerUrl ? new URL(playerUrl, 'https://www.youtube.com').searchParams : [];
+export function subtitleFetchUrl(trackUrl, playerUrl, translateTo = '', baseOrigin = 'https://www.youtube.com') {
+  const url = new URL(trackUrl, baseOrigin);
+  const borrowed = playerUrl ? new URL(playerUrl, baseOrigin).searchParams : [];
   for (const [key, value] of borrowed) {
     if (!TRACK_PARAMS.has(key) && !url.searchParams.has(key)) url.searchParams.set(key, value);
   }

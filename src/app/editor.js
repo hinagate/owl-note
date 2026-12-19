@@ -1394,10 +1394,15 @@ export function renderEditor(
   // Chrome blocks top-level navigation to data: URIs.
   async function openAttachment(att, markUnavailable) {
     const win = window.open();
-    const uri = att && (await getBytes(att));
-    if (!uri) { if (win) win.close(); if (markUnavailable) markUnavailable(); return; }
-    const blob = await (await fetch(uri)).blob();
-    if (win) win.location = URL.createObjectURL(blob);
+    try {
+      const uri = att && (await getBytes(att));
+      if (!uri) { try { win?.close?.(); } catch { /* ignore */ } markUnavailable?.(); return; }
+      const blob = await (await fetch(uri)).blob();
+      if (win) win.location = URL.createObjectURL(blob);
+    } catch {
+      try { win?.close?.(); } catch { /* ignore */ }
+      markUnavailable?.();
+    }
   }
 
   // Wire the clickable file links rendered into the preview by linkifyFileRefs
@@ -1928,7 +1933,10 @@ export function renderEditor(
     insertsInFlight += 1;
     let bytes;
     try { bytes = new Uint8Array(await file.arrayBuffer()); } finally { insertsInFlight -= 1; }
-    let bin = ''; for (let k = 0; k < bytes.length; k++) bin += String.fromCharCode(bytes[k]);
+    let bin = '';
+    for (let k = 0; k < bytes.length; k += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(k, k + 0x8000));
+    }
     const dataUri = `data:${file.type || 'application/octet-stream'};base64,${btoa(bin)}`;
     const { ref, attachments: merged } = attachFile({ name: file.name || 'file', mime: file.type, dataUri }, atts);
     atts = merged;

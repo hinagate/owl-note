@@ -295,8 +295,9 @@ export function createPronounceBar({
       }
     };
     utterance.onend = () => {
+      if (current !== utterance) return;
       stopWatching();
-      if (current === utterance) current = null;
+      current = null;
     };
     utterance.onerror = (event) => {
       // Cut off by the next word, or by leaving the note: both on purpose.

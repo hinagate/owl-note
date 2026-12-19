@@ -66,12 +66,28 @@ async function runDeleteUnreferencedFiles(candidateFileIds, { stubBodyFileIds = 
   await writePendingCleanup(candidates, bodiesToExpand);
 
   for (const bodyId of [...bodiesToExpand]) {
+    let raw;
     try {
-      const full = await decode(await loadNoteBody(bodyId));
+      raw = await loadNoteBody(bodyId);
+    } catch (err) {
+      if (/\b(404|410)\b/.test(String(err?.message || err))) {
+        bodiesToExpand.delete(bodyId);
+        candidates.delete(bodyId);
+      }
+      continue;
+    }
+    try {
+      const full = await decode(raw);
       for (const fileId of driveFileIdsOf(full)) candidates.add(fileId);
       bodiesToExpand.delete(bodyId);
-    } catch { /* keep body + expansion request pending; do not orphan its hidden files */ }
+    } catch (err) {
+      // Keep pending when the key is missing (transient); drop genuinely corrupt
+      // expansion requests so a single bad file cannot wedge GC forever.
+      if (!isMissingKeyError(err)) bodiesToExpand.delete(bodyId);
+    }
   }
+  const writtenFiles = new Set(candidates);
+  const writtenBodies = new Set(bodiesToExpand);
   await writePendingCleanup(candidates, bodiesToExpand);
 
   const referenced = new Set();
@@ -122,10 +138,13 @@ async function runDeleteUnreferencedFiles(candidateFileIds, { stubBodyFileIds = 
       deleted += 1;
     } catch (err) {
       // A prior attempt may have deleted the file but closed before clearing the checkpoint.
-      if (/\b404\b/.test(String(err?.message || err))) candidates.delete(fileId);
+      if (/\b(404|410)\b/.test(String(err?.message || err))) candidates.delete(fileId);
       else console.warn('[owl-note] Drive cleanup: failed to delete', fileId, err);
     }
   }
+  const latest = await readPendingCleanup();
+  for (const f of latest.files) if (!writtenFiles.has(f)) candidates.add(f);
+  for (const b of latest.stubBodies) if (!writtenBodies.has(b)) bodiesToExpand.add(b);
   await writePendingCleanup(candidates, bodiesToExpand);
   return { deleted, pending: candidates.size };
 }

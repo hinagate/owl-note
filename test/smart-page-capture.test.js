@@ -68,6 +68,27 @@ describe('smart page capture', () => {
     expect(result.markdown).toContain('*Image could not be copied: Blob*');
     expect(result.markdown).toContain('could not copy 2 images');
   });
+
+  it('replaces owl-smart-img:1 without corrupting owl-smart-img:10 or higher indices', () => {
+    const images = Array.from({ length: 12 }, (_, index) => ({
+      index,
+      src: `https://images.example/${index}.png`,
+      alt: `Image ${index}`,
+    }));
+    const markdown = images.map((img) => `![${img.alt}](owl-smart-img:${img.index})`).join('\n');
+    const attachments = images.map((img) => ({
+      index: img.index,
+      id: `att-${img.index}`,
+      name: `${img.index}.png`,
+      mime: 'image/png',
+      dataUri: 'data:image/png;base64,AA==',
+    }));
+    const result = assembleSmartPage({ markdown, images }, attachments);
+    expect(result.markdown).toContain('![Image 1](owl-img:att-1)');
+    expect(result.markdown).toContain('![Image 10](owl-img:att-10)');
+    expect(result.markdown).toContain('![Image 11](owl-img:att-11)');
+    expect(result.markdown).not.toContain('att-100');
+  });
 });
 
 describe('smart page image cropping', () => {

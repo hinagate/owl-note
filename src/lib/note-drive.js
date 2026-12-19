@@ -26,7 +26,7 @@ export async function saveNoteBody(noteId, payloadStr, existingFileId) {
       if (!/Drive API (404|410)\b/.test(String(err?.message))) throw err;
     }
   }
-  return client.uploadFile({ name: `note-${noteId}.owlnote`, mime: NOTE_MIME, bytes, hash: noteId });
+  return client.uploadFile({ name: `note-${noteId}.owlnote`, mime: NOTE_MIME, bytes });
 }
 
 export async function loadNoteBody(fileId) {

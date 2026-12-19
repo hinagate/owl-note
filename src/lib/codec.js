@@ -147,6 +147,7 @@ export async function encode(note, { encrypt = ENCRYPT_WRITES, keyId = null } = 
     created: note.created,
     updated: note.updated,
     version: note.version,
+    ...(note._driveBody ? { _driveBody: note._driveBody } : {}),
     [ENC_FIELD]: `${id}.${bytesToBase64url(joined)}`,
   };
   return bytesToBase64url(await deflateRaw(JSON.stringify(envelope)));
@@ -186,8 +187,9 @@ export async function decode(payload) {
 
   const sealed = outer[ENC_FIELD];
   const sep = sealed.indexOf('.');
-  if (sep < 0) throw new Error('malformed encrypted note: no key id separator');
+  if (sep <= 0) throw new Error('malformed encrypted note: no key id separator');
   const raw = base64urlToBytes(sealed.slice(sep + 1));
+  if (raw.length < IV_BYTES + 16) throw new Error('malformed encrypted note: truncated ciphertext');
   // Throws MissingKeyError when this device has not received the key yet — a
   // transient state, NOT a corrupt note. Callers on destructive paths must tell
   // the two apart; see isMissingKeyError in note-key.js.

@@ -104,7 +104,10 @@ export function createEmbedClient({
     // Collapse concurrent callers onto a single in-flight 'ensure' so the model
     // downloads/loads exactly once.
     if (!readyPromise) {
-      readyPromise = post('ensure').then(() => { ready = true; });
+      readyPromise = post('ensure').then(
+        () => { ready = true; },
+        (err) => { readyPromise = null; throw err; },
+      );
     }
     await readyPromise;
   }

@@ -518,6 +518,13 @@ function adoptNewBookmark(id, res, session) {
   ui.activeBookmarkId = res.bookmarkId;
   ui.activeLocalId = null;
   ui.activeLocalFolderId = null;
+  syncCaptureTarget({
+    id,
+    title: ui.current?.title,
+    bookmarkId: res.bookmarkId,
+    localOnly: false,
+    folderId: session.folder,
+  });
 }
 
 // ── Phonetic readings (M10) ─────────────────────────────────────────────────────
@@ -768,6 +775,8 @@ export function resetUI() {
   ui.driveKeysReady = null;
   lastQuickCaptureToken = null;
   quickCaptureQueue = Promise.resolve();
+  lastCaptureTargetSig = null;
+  reviewCountQueue = Promise.resolve();
   ui.indexReady = null;
   ui.driveEnabled = false;
   ui.phonetics = false;
@@ -786,6 +795,8 @@ export function resetUI() {
   askController = null;
   // Drop the semantic singletons + gate so the next boot starts un-opted-in — keeps
   // test runs isolated (each begins with no worker/vector and the flag unread).
+  embedClient?.dispose?.();
+  vectorIndex?.close?.();
   vectorIndex = null;
   embedClient = null;
   semanticEnabled = false;
@@ -1259,13 +1270,19 @@ function showReviewBanner() {
 // an unhandled rejection. Both manual and auto saves count — either is a real value moment.
 // Captures and transcripts are saved by the service worker, and a typed save is worth far
 // less than one of those, so they arrive here with REVIEW_CAPTURE_POINTS.
-async function countSaveTowardReview(points = 1) {
-  if (reviewAsked) return; // already asked once, ever
-  try {
-    const n = (((await chrome.storage.local.get(REVIEW_SAVE_COUNT_KEY))[REVIEW_SAVE_COUNT_KEY]) || 0) + points;
-    await chrome.storage.local.set({ [REVIEW_SAVE_COUNT_KEY]: n });
-    if (n >= REVIEW_SAVE_THRESHOLD) showReviewBanner();
-  } catch { /* best-effort — never block a save */ }
+let reviewCountQueue = Promise.resolve();
+function countSaveTowardReview(points = 1) {
+  if (reviewAsked) return Promise.resolve(); // already asked once, ever
+  const run = reviewCountQueue.catch(() => {}).then(async () => {
+    if (reviewAsked) return;
+    try {
+      const n = (((await chrome.storage.local.get(REVIEW_SAVE_COUNT_KEY))[REVIEW_SAVE_COUNT_KEY]) || 0) + points;
+      await chrome.storage.local.set({ [REVIEW_SAVE_COUNT_KEY]: n });
+      if (n >= REVIEW_SAVE_THRESHOLD) showReviewBanner();
+    } catch { /* best-effort — never block a save */ }
+  });
+  reviewCountQueue = run.catch(() => {});
+  return run;
 }
 
 // --- [Task E18] First-run Welcome note [onboarding] ------------------------------
@@ -1356,6 +1373,7 @@ export async function initUI(rootId) {
   // own tab stays on its note: the worker brings captures to the main tab, and both
   // reacting would pull this one away too.
   if (!noteTabId()) await wireQuickCapture();
+  wireFlushListener();
   // No specific note in the URL — default to the latest. Not in a note's own tab,
   // where some other note would stand in for the one that has gone.
   if (!ui.current && !noteTabId()) await openLatestNote();
@@ -1779,9 +1797,11 @@ async function liveRefreshNoteList() {
   }
 }
 
+const wiredLiveChromes = new WeakSet();
 function wireLiveRefresh() {
   const c = typeof chrome !== 'undefined' ? chrome : undefined;
-  if (!c || !c.bookmarks) return;
+  if (!c || !c.bookmarks || wiredLiveChromes.has(c)) return;
+  wiredLiveChromes.add(c);
   c.bookmarks.onCreated?.addListener(liveRefreshNoteList);
   c.bookmarks.onChanged?.addListener(liveRefreshNoteList);
   c.bookmarks.onRemoved?.addListener(liveRefreshNoteList);
@@ -1953,7 +1973,7 @@ async function consumeQuickCapture(capture) {
     if (lastQuickCaptureToken === token) lastQuickCaptureToken = null;
     throw error;
   }
-  countSaveTowardReview(REVIEW_CAPTURE_POINTS);
+  await countSaveTowardReview(REVIEW_CAPTURE_POINTS);
   // Consume only the value we handled. A newer capture may arrive while the editor
   // is saving, and this older handler must never remove the newer signal.
   try {
@@ -1973,25 +1993,36 @@ function enqueueQuickCapture(capture) {
 // storage writes and bookmark sync never yank the user's view. Read the stored value too:
 // the worker writes it before opening OWL-Note, so a new app tab otherwise misses the
 // onChanged event that occurred before its listener existed.
-async function wireQuickCapture() {
+const wiredQuickChromes = new WeakSet();
+const wiredFlushChromes = new WeakSet();
+function wireFlushListener() {
   const c = typeof chrome !== 'undefined' ? chrome : undefined;
-  if (!c?.storage?.local) return;
-  c?.storage?.onChanged?.addListener((changes, area) => {
-    const value = changes?.[QUICK_CAPTURE_KEY]?.newValue;
-    if (area === 'local' && value) {
-      enqueueQuickCapture(value).catch((e) => console.warn('quick-capture reveal failed', e));
-    }
-  });
-  c?.runtime?.onMessage?.addListener?.((message, _sender, sendResponse) => {
+  if (!c?.runtime?.onMessage?.addListener || wiredFlushChromes.has(c)) return;
+  wiredFlushChromes.add(c);
+  c.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type !== FLUSH_OPEN_NOTE_MESSAGE) return undefined;
     if (!ui.current || ui.current.id !== message.noteId || !ui.editor?.flush) {
-      sendResponse?.({ flushed: false });
-      return undefined;
+      return undefined; // let whichever tab actually holds this note respond
     }
     Promise.resolve(ui.editor.flush())
+      .then(() => settleSaves(message.noteId))
       .then(() => sendResponse?.({ flushed: true }), () => sendResponse?.({ flushed: false }));
     return true;
   });
+}
+
+async function wireQuickCapture() {
+  const c = typeof chrome !== 'undefined' ? chrome : undefined;
+  if (!c?.storage?.local) return;
+  if (!wiredQuickChromes.has(c)) {
+    wiredQuickChromes.add(c);
+    c?.storage?.onChanged?.addListener((changes, area) => {
+      const value = changes?.[QUICK_CAPTURE_KEY]?.newValue;
+      if (area === 'local' && value) {
+        enqueueQuickCapture(value).catch((e) => console.warn('quick-capture reveal failed', e));
+      }
+    });
+  }
   try {
     const pending = (await c.storage.local.get(QUICK_CAPTURE_KEY))[QUICK_CAPTURE_KEY];
     if (pending) await enqueueQuickCapture(pending);
@@ -2034,6 +2065,13 @@ async function refreshPanes() {
       const handles = ui.selected.has(draggedHandle)
         ? [...ui.selected]
         : [draggedHandle];
+      if (folderId === ui.trashId) {
+        const target = await readCaptureTarget();
+        if (target && (ui.notes || []).some((n) => n.id === target.id && handles.includes(n.bookmarkId ?? n.id))) {
+          lastCaptureTargetSig = '';
+          await writeCaptureTarget(null);
+        }
+      }
       for (const handle of handles) {
         await dropNote(handle, folderId);
         followOpenNote(handle, folderId);
@@ -2622,8 +2660,15 @@ export async function togglePin(handle) {
   // Strip device-local UI fields so they are not baked into the synced note payload;
   // loadNotes re-attaches bookmarkId/folderId on read.
   // localOnlyBackups strips attachment data URIs, so read the full copy before saving a pin.
-  const full = note.localOnly ? ((await mirror.getBackup(note.id))?.current || note) : note;
-  const { bookmarkId, folderId, localOnly, draft, ...clean } = { ...note, ...full };
+  let full = note.localOnly ? ((await mirror.getBackup(note.id))?.current || note) : note;
+  if (note._driveBody) {
+    full = await resolveNote(note);
+    if (previewOnlyNotes.has(full)) {
+      toast("Can't pin this note right now — its full text is in Google Drive and could not be loaded", true);
+      return;
+    }
+  }
+  const { bookmarkId, folderId, localOnly, draft, preview, dateAdded, ...clean } = { ...note, ...full };
   const updated = withPinned(clean, !note.pinned);
   const folder = folderId ?? ui.activeFolder;
   const res = await saveNote(updated, folder, bookmarkId ?? undefined);
@@ -2879,10 +2924,13 @@ async function findOrCreateNotebook(parentId, name, cache) {
 }
 
 async function folderForZipDir(dir, root, cache) {
-  const segments = dir.split('/').filter(Boolean);
+  const segments = String(dir || '').split(/[\\/]+/).filter((s) => s && s !== '.' && s !== '..');
   if (segments.length === 0 || segments[0] === 'Inbox') return root;
   let parent = root;
-  for (const seg of segments) parent = await findOrCreateNotebook(parent, seg, cache);
+  for (const rawSeg of segments) {
+    const seg = parent === root && rawSeg === '🗑 Trash' ? 'Imported Trash' : rawSeg;
+    parent = await findOrCreateNotebook(parent, seg, cache);
+  }
   return parent;
 }
 
@@ -2922,7 +2970,7 @@ async function importOne({ id, title, body, attachments, created, updated }, tar
 }
 
 const basename = (p) => p.replace(/^.*[\\/]/, '');
-const dirname = (p) => { const i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
+const dirname = (p) => { const n = String(p || '').replaceAll('\\', '/'); const i = n.lastIndexOf('/'); return i < 0 ? '' : n.slice(0, i); };
 const enexStem = (p) => basename(p).replace(/\.enex$/i, '');
 const docxStem = (p) => basename(p).replace(/\.docx$/i, '');
 

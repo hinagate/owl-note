@@ -47,28 +47,38 @@ export async function createAppData({ name, appProperties }) {
   return res.id;
 }
 
+let folderInFlight = null;
 export async function ensureFolder() {
-  // Always resolve the folder by NAME (never trust a stale cached id): this self-heals when
-  // the user deletes, trashes, or renames the folder in Drive. A deleted/trashed folder is
-  // excluded by `trashed=false`, so a fresh one is created in its place. (drive.file list is
-  // auto-scoped to our own files.)
-  const q = encodeURIComponent(`mimeType='${FOLDER_MIME}' and name='${ATTACH_FOLDER_NAME}' and trashed=false`);
-  const found = await (await authedFetch(`${DRIVE_FILES_URL}?q=${q}&fields=files(id)`)).json();
-  let id = found.files && found.files[0] && found.files[0].id;
-  if (!id) {
-    const created = await (await authedFetch(DRIVE_FILES_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: ATTACH_FOLDER_NAME, mimeType: FOLDER_MIME }),
-    })).json();
-    id = created.id;
+  if (folderInFlight) return folderInFlight;
+  folderInFlight = (async () => {
+    // Always resolve the folder by NAME (never trust a stale cached id): this self-heals when
+    // the user deletes, trashes, or renames the folder in Drive. A deleted/trashed folder is
+    // excluded by `trashed=false`, so a fresh one is created in its place. (drive.file list is
+    // auto-scoped to our own files.)
+    const q = encodeURIComponent(`mimeType='${FOLDER_MIME}' and name='${ATTACH_FOLDER_NAME}' and trashed=false`);
+    const found = await (await authedFetch(`${DRIVE_FILES_URL}?q=${q}&fields=files(id)`)).json();
+    let id = found.files && found.files[0] && found.files[0].id;
+    if (!id) {
+      const created = await (await authedFetch(DRIVE_FILES_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: ATTACH_FOLDER_NAME, mimeType: FOLDER_MIME }),
+      })).json();
+      id = created.id;
+    }
+    await chrome.storage.local.set({ [FOLDER_KEY]: id });
+    return id;
+  })();
+  try {
+    return await folderInFlight;
+  } finally {
+    folderInFlight = null;
   }
-  await chrome.storage.local.set({ [FOLDER_KEY]: id });
-  return id;
 }
 
 export async function findByHash(hash) {
-  const q = encodeURIComponent(`appProperties has { key='owlHash' and value='${hash}' } and trashed=false`);
+  const safe = String(hash ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const q = encodeURIComponent(`appProperties has { key='owlHash' and value='${safe}' } and trashed=false`);
   const res = await (await authedFetch(`${DRIVE_FILES_URL}?q=${q}&fields=files(id)`)).json();
   return (res.files && res.files[0] && res.files[0].id) || null;
 }
@@ -77,12 +87,19 @@ export async function uploadFile({ name, mime, bytes, hash }) {
   if (bytes.length > MAX_ATTACH_BYTES) throw new Error(`Attachment too large (max ${MAX_ATTACH_BYTES} bytes)`);
   // ensureFolder re-resolves by name on every call, so the parent is always a live folder.
   const folderId = await ensureFolder();
-  const meta = { name, mimeType: mime, parents: [folderId], appProperties: { owlHash: hash } };
-  const boundary = 'owlnote' + hash;
   const enc = new TextEncoder();
+  const hashStr = hash == null ? '' : String(hash);
+  const meta = {
+    name,
+    mimeType: mime,
+    parents: [folderId],
+    ...(hashStr && enc.encode(`owlHash${hashStr}`).length <= 124 ? { appProperties: { owlHash: hashStr } } : {}),
+  };
+  const boundary = `owlnote-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`;
+  const safeMime = String(mime || 'application/octet-stream').replace(/[\r\n]+/g, '').trim() || 'application/octet-stream';
   const head = enc.encode(
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n` +
-    `--${boundary}\r\nContent-Type: ${mime}\r\n\r\n`,
+    `--${boundary}\r\nContent-Type: ${safeMime}\r\n\r\n`,
   );
   const tail = enc.encode(`\r\n--${boundary}--`);
   const body = new Uint8Array(head.length + bytes.length + tail.length);
@@ -97,7 +114,7 @@ export async function uploadFile({ name, mime, bytes, hash }) {
 }
 
 export async function getMedia(fileId) {
-  const url = `${DRIVE_FILES_URL}/${fileId}?alt=media`;
+  const url = `${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}?alt=media`;
   let token = await auth.getAccessToken();
   try {
     return await downloadWithStallDeadline(url, { headers: { Authorization: `Bearer ${token}` } });
@@ -113,7 +130,7 @@ export async function getMedia(fileId) {
 
 // Overwrite an existing file's bytes (simple media update). Returns the fileId.
 export async function updateMedia(fileId, bytes) {
-  await authedFetch(`${DRIVE_UPLOAD_URL}/${fileId}?uploadType=media`, {
+  await authedFetch(`${DRIVE_UPLOAD_URL}/${encodeURIComponent(fileId)}?uploadType=media`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/octet-stream' },
     body: bytes,
@@ -123,7 +140,7 @@ export async function updateMedia(fileId, bytes) {
 }
 
 export async function deleteFile(fileId) {
-  await authedFetch(`${DRIVE_FILES_URL}/${fileId}`, { method: 'DELETE' });
+  await authedFetch(`${DRIVE_FILES_URL}/${encodeURIComponent(fileId)}`, { method: 'DELETE' });
 }
 
 // Publish one app-created file as read-only and return its normal Drive viewer URL.

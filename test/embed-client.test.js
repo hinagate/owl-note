@@ -85,6 +85,20 @@ describe('createEmbedClient', () => {
       await Promise.all([p1, p2]);
       expect(client.stats().ready).toBe(true);
     });
+
+    it('retries cleanly after an ensure rejection', async () => {
+      const client = createEmbedClient({ createWorker: factory });
+      const first = client.ensureReady();
+      const w = FakeWorker.instances[0];
+      w.replyTo(0, { ok: false, code: 'MODEL_LOAD_FAILED', message: 'offline' });
+      await expect(first).rejects.toMatchObject({ code: 'MODEL_LOAD_FAILED' });
+
+      const second = client.ensureReady();
+      expect(w.posted.filter((m) => m.msg.type === 'ensure')).toHaveLength(2);
+      w.replyTo(1, { ok: true });
+      await second;
+      expect(client.stats()).toEqual({ spawned: true, ready: true });
+    });
   });
 
   describe('embedding + e5 prefixes', () => {

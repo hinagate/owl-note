@@ -3,15 +3,16 @@ import * as bm from './bookmarks.js';
 import * as mirror from './mirror.js';
 import { decode } from './codec.js';
 import { driveFileIdsOf, deleteUnreferencedFiles } from './drive-gc.js';
+import { readCaptureTarget, writeCaptureTarget } from './capture-target.js';
 
-const TRASH_TITLE = '🗑 Trash';
-const TRASH_ID_KEY = 'owl:trash-id';
+export const TRASH_TITLE = '🗑 Trash';
+export const TRASH_ID_KEY = 'owl:trash-id';
 const ORIGIN_KEY = 'owl:trash-origins';
 
 export async function ensureTrash(rootId) {
   const stored = (await chrome.storage.local.get(TRASH_ID_KEY))[TRASH_ID_KEY];
   if (stored) {
-    try { const [n] = await chrome.bookmarks.get(stored); if (n && !n.url) return stored; } catch { /* recreate */ }
+    try { const [n] = await chrome.bookmarks.get(stored); if (n && !n.url && n.parentId === rootId) return stored; } catch { /* recreate */ }
   }
   for (const c of await chrome.bookmarks.getChildren(rootId)) {
     if (!c.url && c.title === TRASH_TITLE) { await chrome.storage.local.set({ [TRASH_ID_KEY]: c.id }); return c.id; }
@@ -24,22 +25,49 @@ export async function ensureTrash(rootId) {
 async function getOrigins() { return (await chrome.storage.local.get(ORIGIN_KEY))[ORIGIN_KEY] || {}; }
 async function setOrigins(m) { await chrome.storage.local.set({ [ORIGIN_KEY]: m }); }
 
+async function isUnderRoot(folderId, rootId, trashId) {
+  if (!folderId || folderId === trashId) return false;
+  if (folderId === rootId) return true;
+  const seen = new Set([folderId]);
+  let cur = folderId;
+  while (cur) {
+    try {
+      const [node] = await chrome.bookmarks.get(cur);
+      if (!node || node.url) return false;
+      if (node.parentId === rootId) return true;
+      if (!node.parentId || seen.has(node.parentId)) return false;
+      seen.add(node.parentId);
+      cur = node.parentId;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function trashNotes(notes, trashId) {
   const origins = await getOrigins();
+  const trashedIds = new Set();
   for (const n of notes) {
     if (!n || n.draft) continue;
     origins[n.id] = n.folderId;
+    trashedIds.add(n.id);
     if (n.bookmarkId) await bm.moveNote(n.bookmarkId, trashId);
     else await mirror.setFolder(n.id, trashId);
   }
   await setOrigins(origins);
+  if (trashedIds.size) {
+    const target = await readCaptureTarget();
+    if (target && trashedIds.has(target.id)) await writeCaptureTarget(null);
+  }
 }
 
 export async function restoreNotes(notes, rootId) {
   const origins = await getOrigins();
+  const trashId = (await chrome.storage.local.get(TRASH_ID_KEY))[TRASH_ID_KEY] || null;
   for (const n of notes) {
     let dest = origins[n.id] || rootId;
-    try { const [f] = await chrome.bookmarks.get(dest); if (!f || f.url) dest = rootId; } catch { dest = rootId; }
+    if (!(await isUnderRoot(dest, rootId, trashId))) dest = rootId;
     if (n.bookmarkId) await bm.moveNote(n.bookmarkId, dest);
     else await mirror.setFolder(n.id, dest);
     delete origins[n.id];

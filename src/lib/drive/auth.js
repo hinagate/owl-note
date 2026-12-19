@@ -24,7 +24,7 @@ function hasChromeAuth() {
 }
 
 function isUserCancellation(err) {
-  return /did not approve|access_denied|cancel|user denied/i.test(String(err?.message || err || ''));
+  return /did not approve|access_denied|cancel|closed|user denied/i.test(String(err?.message || err || ''));
 }
 
 async function chromeGetAuthToken(interactive) {
@@ -46,7 +46,17 @@ async function writeTokens(t) {
   await chrome.storage.local.set({ [TOKENS]: t });
 }
 
+let silentWebRefresh = null;
 async function webAuthToken({ interactive, prompt }) {
+  if (!interactive) {
+    if (silentWebRefresh) return silentWebRefresh;
+    silentWebRefresh = runWebAuthToken({ interactive, prompt });
+    try { return await silentWebRefresh; } finally { silentWebRefresh = null; }
+  }
+  return runWebAuthToken({ interactive, prompt });
+}
+
+async function runWebAuthToken({ interactive, prompt }) {
   if (!OAUTH_CLIENT_ID) throw needsAuth('Google Drive OAuth is not configured.');
   if (typeof chrome === 'undefined' || typeof chrome.identity?.launchWebAuthFlow !== 'function') {
     throw needsAuth('Browser identity API is not available');
@@ -78,7 +88,7 @@ export async function isConnected() {
   const t = await readTokens();
   if (!t) return false;
   if (t.mode === 'chrome') return true;
-  if (t.mode === 'web') return !!t.accessToken;
+  if (t.mode === 'web') return true;
   return !!t.refreshToken; // legacy pre-secret-removal record pending silent migration
 }
 

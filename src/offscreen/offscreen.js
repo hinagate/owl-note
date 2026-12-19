@@ -53,7 +53,10 @@ function status(patch) {
   send({ type: 'owl-capture-status', status: patch });
 }
 
+let opSeq = 0;
+
 function teardown() {
+  opSeq += 1;
   stopping = true;
   clearTimeout(restartTimer);
   clearTimeout(availabilityTimer);
@@ -103,13 +106,18 @@ async function reportLanguages(Recognition) {
   });
 }
 
-async function prepare({ lang, sessionToken, polling = false }) {
+async function prepare({ lang, sessionToken, polling = false, seq = null }) {
+  const mySeq = polling && seq !== null ? seq : ++opSeq;
   language = normalizeSpeechLanguage(lang);
   clearTimeout(availabilityTimer);
-  if (!polling) availabilityDeadline = Date.now() + AVAILABILITY_DEADLINE_MS;
+  if (!polling) {
+    stopping = false;
+    availabilityDeadline = Date.now() + AVAILABILITY_DEADLINE_MS;
+  }
   const Recognition = nativeSpeechConstructor(globalThis);
   status({ asr: 'checking', engine: 'chrome-native', lang: language });
   const availability = await checkNativeSpeechAvailability(Recognition, language);
+  if (mySeq !== opSeq || stopping) return;
 
   if (availability === 'available') {
     status({ asr: 'ready', engine: 'chrome-native', lang: language });
@@ -131,7 +139,7 @@ async function prepare({ lang, sessionToken, polling = false }) {
     }
     status({ asr: 'downloading', engine: 'chrome-native', lang: language });
     availabilityTimer = setTimeout(
-      () => prepare({ lang: language, sessionToken, polling: true }),
+      () => prepare({ lang: language, sessionToken, polling: true, seq: mySeq }),
       AVAILABILITY_POLL_MS,
     );
     return;
@@ -206,12 +214,14 @@ function wireRecognition(Recognition) {
 
 async function start({ streamId, lang, sessionToken }) {
   teardown();
+  const mySeq = ++opSeq;
   stopping = false;
   errorRestarts = [];
   language = normalizeSpeechLanguage(lang);
 
   const Recognition = nativeSpeechConstructor(globalThis);
   const availability = await checkNativeSpeechAvailability(Recognition, language);
+  if (mySeq !== opSeq || stopping) return;
   if (availability !== 'available') {
     if (availability === 'downloadable') {
       status({ asr: 'needs-install', engine: 'chrome-native', lang: language });
@@ -222,11 +232,13 @@ async function start({ streamId, lang, sessionToken }) {
     return;
   }
 
+  let acquired;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
+    acquired = await navigator.mediaDevices.getUserMedia({
       audio: { mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId } },
     });
   } catch (error) {
+    if (mySeq !== opSeq || stopping) return;
     status({
       asr: 'error',
       engine: 'chrome-native',
@@ -234,6 +246,11 @@ async function start({ streamId, lang, sessionToken }) {
     });
     return;
   }
+  if (mySeq !== opSeq || stopping) {
+    try { acquired?.getTracks().forEach((track) => track.stop()); } catch { /* stopped */ }
+    return;
+  }
+  stream = acquired;
 
   recognitionTrack = stream.getAudioTracks()[0] || null;
   if (!recognitionTrack) {
@@ -248,6 +265,10 @@ async function start({ streamId, lang, sessionToken }) {
     playbackContext = new AudioContext();
     playbackContext.createMediaStreamSource(stream).connect(playbackContext.destination);
     try { await playbackContext.resume(); } catch { /* it may already be running */ }
+    if (mySeq !== opSeq || stopping) {
+      teardown();
+      return;
+    }
 
     recognitionTrack.addEventListener('ended', () => {
       if (!stopping) {

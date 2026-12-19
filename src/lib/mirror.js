@@ -15,10 +15,24 @@ const watchedChanges = new WeakSet();
 function stripAttachmentData(attachments) {
   if (!Array.isArray(attachments)) return attachments;
   return attachments.map((a) => {
-    if (!a || !('dataUri' in a)) return a;
+    if (!a || typeof a !== 'object') return a;
     const { dataUri: _omitted, ...rest } = a;
     return rest;
   });
+}
+
+function cloneMetaEntry(meta) {
+  if (!meta || !meta.current) return null;
+  const { current, ...rest } = meta;
+  return {
+    ...rest,
+    current: {
+      ...current,
+      ...(Array.isArray(current.attachments)
+        ? { attachments: current.attachments.map((a) => (a && typeof a === 'object' ? { ...a } : a)) }
+        : {}),
+    },
+  };
 }
 
 function toMetaEntry(entry) {
@@ -51,7 +65,7 @@ function cacheForLocal() {
       if (area !== 'local') return;
       const currentLocal = globalThis.chrome?.storage?.local;
       const currentState = currentLocal && metaCaches.get(currentLocal);
-      if (!currentState) return;
+      if (!currentState || (!currentState.ready && !currentState.loading)) return;
       for (const [k, change] of Object.entries(changes || {})) {
         if (!k.startsWith(NOTE_PREFIX)) continue;
         const meta = change && 'newValue' in change ? toMetaEntry(change.newValue) : null;
@@ -75,6 +89,7 @@ async function ensureMetaCache() {
   if (!state.loading) {
     state.touched.clear();
     state.loading = chrome.storage.local.get(null).then((all) => {
+      state.map.clear();
       for (const [k, v] of Object.entries(all || {})) {
         if (!k.startsWith(NOTE_PREFIX)) continue;
         const meta = toMetaEntry(v);
@@ -90,6 +105,7 @@ async function ensureMetaCache() {
       state.loading = null;
       return state.map;
     }).catch((err) => {
+      state.map.clear();
       state.touched.clear();
       state.loading = null;
       throw err;
@@ -111,6 +127,16 @@ export async function saveBackup(note, opts = {}) {
   updateMetaCache(note.id, entry);
 }
 
+export async function restoreBackupEntry(id, entry) {
+  if (!entry) {
+    await chrome.storage.local.remove(KEY(id));
+    updateMetaCache(id, null);
+    return;
+  }
+  await chrome.storage.local.set({ [KEY(id)]: entry });
+  updateMetaCache(id, entry);
+}
+
 export async function getBackup(id) {
   return (await chrome.storage.local.get(KEY(id)))[KEY(id)] || null;
 }
@@ -118,7 +144,7 @@ export async function getBackup(id) {
 // Lightweight lookup without attachment data URIs, for list/search metadata.
 export async function getBackupMeta(id) {
   const map = await ensureMetaCache();
-  if (map) return map.get(id) || null;
+  if (map) return cloneMetaEntry(map.get(id) || null);
   return toMetaEntry(await getBackup(id));
 }
 
@@ -133,7 +159,7 @@ async function allEntries() {
 }
 
 export async function allBackups() {
-  return (await allEntries()).map((e) => e.current);
+  return (await allEntries()).filter((e) => e && e.current).map((e) => e.current);
 }
 
 export async function healMissing(existingIds) {
@@ -155,15 +181,18 @@ export async function localOnlyBackups(folderId) {
   const map = await ensureMetaCache();
   const entries = map ? [...map.values()] : (await allEntries()).map(toMetaEntry).filter(Boolean);
   return entries
-    .filter((e) => e.localOnly && filedHere(e.folderId))
-    .map((e) => ({ ...e.current, bookmarkId: null, localOnly: true, folderId: e.folderId }));
+    .filter((e) => e && e.localOnly && e.current && filedHere(e.folderId))
+    .map((e) => {
+      const cloned = cloneMetaEntry(e);
+      return { ...cloned.current, bookmarkId: null, localOnly: true, folderId: cloned.folderId };
+    });
 }
 
 // Every device-local note (with its folderId), for callers that must include
 // non-bookmark notes — e.g. the Markdown export, so image notes aren't lost.
 export async function allLocalOnly() {
   return (await allEntries())
-    .filter((e) => e.localOnly)
+    .filter((e) => e && e.localOnly && e.current)
     .map((e) => ({ ...e.current, folderId: e.folderId }));
 }
 
@@ -243,7 +272,7 @@ export async function recoverStrandedNotes({
     const fresh = (await chrome.storage.local.get(k))[k];
     if (!unchanged(fresh, e)) continue;
     await chrome.storage.local.set({ [k]: next });
-    updateMetaCache(e.current.id, next);
+    updateMetaCache(k.slice(NOTE_PREFIX.length), next);
     if (!isListed) recovered += 1;
   }
   return recovered;
@@ -255,13 +284,13 @@ export async function recoverStrandedNotes({
 export async function fileAbandonedSave(id, { bookmarkedIds, folderFor }) {
   const k = KEY(id);
   const entry = (await chrome.storage.local.get(k))[k];
-  if (!entry || !entry.pending || entry.localOnly) return false;
+  if (!entry || !entry.pending) return false;
   const isListed = (await bookmarkedIds()).has(id);
   const next = isListed
-    ? withoutPending(entry)
-    : { ...withoutPending(entry), folderId: await folderFor(entry.pending.folderId), localOnly: true };
+    ? { ...withoutPending(entry), localOnly: false }
+    : { ...withoutPending(entry), folderId: entry.folderId ?? await folderFor(entry.pending.folderId), localOnly: true };
   const fresh = (await chrome.storage.local.get(k))[k];
-  if (!unchanged(fresh, entry)) return false;
+  if (!fresh || fresh.pending?.at !== entry.pending.at) return false;
   await chrome.storage.local.set({ [k]: next });
   updateMetaCache(id, next);
   return !isListed;
@@ -274,7 +303,7 @@ export async function isLocalOnly(id) {
 
 export async function setFolder(id, folderId) {
   const e = (await chrome.storage.local.get(KEY(id)))[KEY(id)];
-  if (!e) return;
+  if (!e || !e.current || !e.localOnly) return;
   const next = { ...e, folderId, localOnly: true };
   await chrome.storage.local.set({ [KEY(id)]: next });
   updateMetaCache(id, next);

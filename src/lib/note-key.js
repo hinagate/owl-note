@@ -71,6 +71,16 @@ function syncArea() {
   try { return chrome.storage.sync || null; } catch { return null; }
 }
 
+export function isValidKeyEntry(id, b64) {
+  if (!/^[A-Za-z0-9_-]{8}$/.test(id) || typeof b64 !== 'string') return false;
+  try {
+    const bytes = base64urlToBytes(b64);
+    return bytes.length === 32 && bytesToBase64url(bytes) === b64;
+  } catch {
+    return false;
+  }
+}
+
 function collectKeys(obj, into) {
   for (const [k, v] of Object.entries(obj || {})) {
     if (k.startsWith(KEY_PREFIX) && typeof v === 'string') into[k.slice(KEY_PREFIX.length)] = v;
@@ -126,9 +136,9 @@ async function importKey(b64) {
 // wrapped — losing it would mean encrypting under a key we cannot reload.
 async function persist(id, b64) {
   const ring = await rawKeys();
-  await chrome.storage.local.set({ [KEY_PREFIX + id]: b64 });
-  await reindex([...Object.keys(ring), id]);
+  const nextIds = [...new Set([...Object.keys(ring), id])];
   ringCache = { ...ring, [id]: b64 };
+  await chrome.storage.local.set({ [KEY_PREFIX + id]: b64, [KEY_INDEX]: nextIds });
   const sync = syncArea();
   if (sync) { try { await sync.set({ [KEY_PREFIX + id]: b64 }); } catch { /* offline / quota — local copy stands, retried by reconcileKeyring */ } }
 }
@@ -154,18 +164,27 @@ export async function reconcileKeyring() {
     const ids = (await chrome.storage.local.get(KEY_INDEX))[KEY_INDEX];
     if (Array.isArray(ids) && ids.length) {
       collectKeys(await chrome.storage.local.get(ids.map((id) => KEY_PREFIX + id)), localKeys);
+    } else if (ids === undefined) {
+      collectKeys(await chrome.storage.local.get(null), localKeys);
     }
   } catch { localKeys = {}; }
 
-  // Pull: anything sync knows that this device does not.
+  // Pull: anything valid sync knows that this device does not yet hold.
+  // Never overwrite an existing local key ID on collision.
   const toLocal = {};
-  for (const [id, b64] of Object.entries(synced)) if (localKeys[id] !== b64) toLocal[KEY_PREFIX + id] = b64;
+  const pulledIds = [];
+  for (const [id, b64] of Object.entries(synced)) {
+    if (!localKeys[id] && isValidKeyEntry(id, b64)) {
+      toLocal[KEY_PREFIX + id] = b64;
+      pulledIds.push(id);
+    }
+  }
   let pulled = 0;
-  if (Object.keys(toLocal).length) {
+  if (pulledIds.length) {
     try {
-      await chrome.storage.local.set(toLocal);
-      await reindex([...Object.keys(localKeys), ...Object.keys(synced)]);
-      pulled = Object.keys(toLocal).length;
+      const nextIds = [...new Set([...Object.keys(localKeys), ...pulledIds])];
+      await chrome.storage.local.set({ ...toLocal, [KEY_INDEX]: nextIds });
+      pulled = pulledIds.length;
       invalidate();
     } catch { /* best-effort; the union is still readable from sync */ }
   }
@@ -248,13 +267,7 @@ export async function importKeyring(ring) {
   const have = await rawKeys();
   let added = 0;
   for (const [id, b64] of Object.entries(incoming)) {
-    if (!/^[A-Za-z0-9_-]{8}$/.test(id) || typeof b64 !== 'string' || have[id]) continue;
-    // Never persist a malformed backup entry: an invalid key could otherwise be
-    // selected as the active key on a fresh install and break every later save.
-    try {
-      const bytes = base64urlToBytes(b64);
-      if (bytes.length !== 32 || bytesToBase64url(bytes) !== b64) continue;
-    } catch { continue; }
+    if (have[id] || !isValidKeyEntry(id, b64)) continue;
     await persist(id, b64);
     added += 1;
   }

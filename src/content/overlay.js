@@ -263,7 +263,9 @@
     bubble.style.bottom = 'auto';
     bubble.style.transform = 'none';
   });
-  bubble.addEventListener('pointerup', () => { drag = null; bubble.classList.remove('dragging'); });
+  const endDrag = () => { drag = null; bubble.classList.remove('dragging'); };
+  bubble.addEventListener('pointerup', endDrag);
+  bubble.addEventListener('pointercancel', endDrag);
 
   // Where the newest sentence begins: after ". " in spaced scripts, or straight after
   // 。！？, which Chinese and Japanese follow with no space. Skipping a fixed two
@@ -476,16 +478,38 @@
   // Fullscreen puts a different element on top of everything; the bubble has to
   // move into it or it vanishes exactly when the video gets most watchable.
   function attach() {
-    const parent = document.fullscreenElement || document.body;
-    if (host.parentNode !== parent) parent.append(host);
+    const parent = document.fullscreenElement || document.body || document.documentElement;
+    if (parent && host.parentNode !== parent) parent.append(host);
   }
   document.addEventListener('fullscreenchange', attach);
+
+  const onMessage = (msg) => {
+    if (!msg) return;
+    if (msg.type === 'owl-overlay-update') render(msg);
+    if (msg.type === 'owl-overlay-history') {
+      historyText = String(msg.text || '');
+      historyCues = Number(msg.cueCount) || 0;
+      if (fullMode) paint();
+    }
+    if (msg.type === 'owl-overlay-close') detach();
+  };
+
+  // A navigation revokes activeTab, so the worker can no longer reach or redraw
+  // this bubble — anything it still says is frozen and wrong. Remove it here
+  // while the page can still act (including when Chrome keeps it in BFCache)
+  // rather than leaving stale state pinned over the new document.
+  const onPageHide = () => {
+    if (!armedMode) send({ type: 'owl-capture-paused' });
+    detach();
+  };
 
   function detach() {
     clearInterval(timer);
     clearTimeout(historyPending);
     document.removeEventListener('fullscreenchange', attach);
     window.removeEventListener('pointerdown', closeOnOutside, true);
+    chrome.runtime.onMessage.removeListener?.(onMessage);
+    window.removeEventListener('pagehide', onPageHide);
     host.remove();
     window.__owlOverlay = null;
   }
@@ -502,25 +526,8 @@
 
   const timer = setInterval(() => send({ type: 'owl-video-time', videoTime: videoTime() }), HEARTBEAT_MS);
 
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (!msg) return;
-    if (msg.type === 'owl-overlay-update') render(msg);
-    if (msg.type === 'owl-overlay-history') {
-      historyText = String(msg.text || '');
-      historyCues = Number(msg.cueCount) || 0;
-      if (fullMode) paint();
-    }
-    if (msg.type === 'owl-overlay-close') detach();
-  });
-
-  // A navigation revokes activeTab, so the worker can no longer reach or redraw
-  // this bubble — anything it still says is frozen and wrong. Remove it here
-  // while the page can still act (including when Chrome keeps it in BFCache)
-  // rather than leaving stale state pinned over the new document.
-  window.addEventListener('pagehide', () => {
-    send({ type: 'owl-capture-paused' });
-    detach();
-  });
+  chrome.runtime.onMessage.addListener(onMessage);
+  window.addEventListener('pagehide', onPageHide);
 
   window.__owlOverlay = { show: attach, hide: detach };
   attach();

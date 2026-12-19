@@ -139,9 +139,14 @@ export async function ensureRoot() {
 
 export async function listNotebooks(rootId) {
   const out = [];
+  const seenFolders = new Set([rootId]);
   async function walk(id) {
-    for (const c of await chrome.bookmarks.getChildren(id)) {
-      if (!c.url) {
+    let children;
+    if (id === rootId) children = await chrome.bookmarks.getChildren(id);
+    else { try { children = await chrome.bookmarks.getChildren(id); } catch { return; } }
+    for (const c of children) {
+      if (!c.url && !seenFolders.has(c.id)) {
+        seenFolders.add(c.id);
         out.push({ id: c.id, title: c.title, parentId: c.parentId });
         await walk(c.id);
       }
@@ -167,14 +172,19 @@ export async function allNotes(rootId) {
 export async function notesInTree(rootId) {
   const notes = [];
   const folderIds = [rootId];
+  const seenFolders = new Set([rootId]);
   // A note moved deeper while the walk runs (a drag, another device's sync) is met
   // again in its new notebook; listing it twice broke the Ask index's rebuild.
   const seen = new Set();
   async function walk(id) {
-    for (const c of await chrome.bookmarks.getChildren(id)) {
+    let children;
+    if (id === rootId) children = await chrome.bookmarks.getChildren(id);
+    else { try { children = await chrome.bookmarks.getChildren(id); } catch { return; } }
+    for (const c of children) {
       if (c.url) {
         if (isNoteUrl(c.url) && !seen.has(c.id) && seen.add(c.id)) notes.push({ bookmarkId: c.id, folderId: id, title: c.title, url: c.url, payload: payloadFromUrl(c.url), dateAdded: c.dateAdded });
-      } else {
+      } else if (!seenFolders.has(c.id)) {
+        seenFolders.add(c.id);
         folderIds.push(c.id);
         await walk(c.id);
       }

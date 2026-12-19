@@ -69,4 +69,26 @@ describe('unzip', () => {
   it('throws on non-zip input', async () => {
     await expect(unzip(enc('not a zip at all'))).rejects.toThrow();
   });
+
+  it('throws clean errors on invalid local file headers, truncated entries, and unsupported compression methods', async () => {
+    const valid = await storedZipBytes([{ path: 'a.txt', text: 'hello' }]);
+
+    const badLocal = valid.slice();
+    badLocal[0] = 0x00;
+    await expect(unzip(badLocal)).rejects.toThrow(/invalid local file header/i);
+
+    const view = new DataView(valid.buffer, valid.byteOffset, valid.byteLength);
+    // Locate CD header and inflate compressed size past archive length.
+    let cdPos = -1;
+    for (let i = 0; i <= valid.length - 4; i++) {
+      if (view.getUint32(i, true) === 0x02014b50) { cdPos = i; break; }
+    }
+    const truncated = valid.slice();
+    new DataView(truncated.buffer).setUint32(cdPos + 20, 9999, true);
+    await expect(unzip(truncated)).rejects.toThrow(/truncated entry/i);
+
+    const badMethod = valid.slice();
+    new DataView(badMethod.buffer).setUint16(cdPos + 10, 99, true);
+    await expect(unzip(badMethod)).rejects.toThrow(/unsupported zip compression method/i);
+  });
 });

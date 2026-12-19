@@ -22,7 +22,14 @@ export function buildImplicitAuthUrl({ clientId, redirectUri, scope, prompt, sta
 }
 
 export function parseTokenRedirect(redirectUrl, expectedState) {
-  const u = new URL(redirectUrl);
+  let u;
+  try {
+    u = new URL(String(redirectUrl || ''));
+  } catch {
+    const e = new Error('Invalid OAuth redirect URL');
+    e.name = 'NeedsAuth';
+    throw e;
+  }
   const hash = new URLSearchParams(u.hash.replace(/^#/, ''));
   const error = hash.get('error') || u.searchParams.get('error');
   if (error) {
@@ -42,6 +49,7 @@ export function parseTokenRedirect(redirectUrl, expectedState) {
     e.name = 'NeedsAuth';
     throw e;
   }
-  const expiresIn = Number(hash.get('expires_in')) || 3600;
+  const rawExp = Number(hash.get('expires_in'));
+  const expiresIn = rawExp > 0 ? rawExp : 3600;
   return { accessToken, expiresIn };
 }

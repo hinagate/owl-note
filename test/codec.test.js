@@ -210,6 +210,31 @@ describe('codec encryption', () => {
       const err = await decode(payload).catch((e) => e);
       expect(err.envelope.attachments[0].driveFileId).toBe('KEEP1');
     });
+
+    it('preserves _driveBody on encrypted outer envelopes', async () => {
+      const note = { ...createNote({ title: 'Big', body: 'secret body' }), _driveBody: 'DRIVE-BODY-1' };
+      const payload = await sealAndForget(note);
+      const err = await decode(payload).catch((e) => e);
+      expect(err).toBeInstanceOf(MissingKeyError);
+      expect(err.envelope._driveBody).toBe('DRIVE-BODY-1');
+    });
+  });
+
+  it('throws a malformed-payload error (not MissingKeyError) on empty keyId or truncated ciphertext', async () => {
+    const makeRaw = async (obj) => {
+      const cs = new CompressionStream('deflate-raw');
+      const w = cs.writable.getWriter();
+      w.write(new TextEncoder().encode(JSON.stringify(obj)));
+      w.close();
+      const buf = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+      const { bytesToBase64url } = await import('../src/lib/base64url.js');
+      return bytesToBase64url(buf);
+    };
+    const emptyKey = await makeRaw({ id: 'n1', _enc: '.AAAA' });
+    const truncated = await makeRaw({ id: 'n2', _enc: 'k1.AAAA' });
+
+    await expect(decode(emptyKey)).rejects.toThrow(/malformed encrypted note: no key id separator/i);
+    await expect(decode(truncated)).rejects.toThrow(/malformed encrypted note: truncated ciphertext/i);
   });
 });
 

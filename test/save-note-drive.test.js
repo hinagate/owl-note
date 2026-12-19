@@ -114,4 +114,61 @@ describe('saveNote — the returned note says where its body lives on Drive', ()
     expect(noteDrive.deleteNoteBody).toHaveBeenCalledWith('OLDFILE');
     expect(res.note).not.toHaveProperty('_driveBody');
   });
+
+  it('rejects saving an unloaded or preview-truncated Drive-backed stub without touching bookmarks or deleting Drive body', async () => {
+    const root = await bm.ensureRoot();
+    const orig = createNote({ title: 'Stubbed', body: 'full original body' });
+    const bookmarkId = await bm.createNote(root, orig.title, await encodeStubLike(orig));
+    const missingBody = { ...orig, _driveBody: 'BODY1', body: undefined };
+    const previewOnly = { ...orig, _driveBody: 'BODY1', body: 'preview only', preview: 'preview only' };
+
+    await expect(saveNote(missingBody, root, bookmarkId, async (n) => n)).rejects.toThrow(/unloaded Drive-backed/i);
+    await expect(saveNote(previewOnly, root, bookmarkId, async (n) => n)).rejects.toThrow(/unloaded Drive-backed/i);
+    expect(noteDrive.deleteNoteBody).not.toHaveBeenCalled();
+  });
+
+  it('saves localOnly before deleting the bookmark when an existing note grows past the cap with Drive off', async () => {
+    const root = await bm.ensureRoot();
+    const orig = createNote({ title: 'Growing', body: 'short' });
+    const first = await saveNote(orig, root, undefined, async (n) => n);
+    const mirror = await import('../src/lib/mirror.js');
+    const order = [];
+    const saveSpy = vi.spyOn(mirror, 'saveBackup').mockImplementation(async (n, opts) => {
+      if (opts?.localOnly === true) order.push('saveLocalOnly');
+      return undefined;
+    });
+    const delSpy = vi.spyOn(bm, 'deleteNote').mockImplementation(async () => {
+      order.push('deleteBookmark');
+    });
+
+    try {
+      const res = await saveNote({ ...first.note, body: bigBody() }, root, first.bookmarkId, async (n) => n, async () => null);
+      expect(res.status).toBe('capped');
+      expect(order).toEqual(['saveLocalOnly', 'deleteBookmark']);
+    } finally {
+      saveSpy.mockRestore();
+      delSpy.mockRestore();
+    }
+  });
+
+  it('retains driveFileId on attachments returned in saved.note after offload', async () => {
+    const root = await bm.ensureRoot();
+    const note = createNote({
+      title: 'With image',
+      body: '![pic](owl-img:img1)',
+      attachments: [{ id: 'img1', name: 'pic.png', mime: 'image/png', dataUri: 'data:image/png;base64,AAAA' }],
+    });
+    const offload = async (n) => ({
+      ...n,
+      attachments: [{ id: 'img1', name: 'pic.png', mime: 'image/png', driveFileId: 'DRIVE-IMG-1' }],
+    });
+    const res = await saveNote(note, root, undefined, offload);
+    expect(res.note.attachments[0].driveFileId).toBe('DRIVE-IMG-1');
+    expect(res.note.attachments[0].dataUri).toBe('data:image/png;base64,AAAA');
+  });
 });
+
+async function encodeStubLike(note) {
+  const { encode } = await import('../src/lib/codec.js');
+  return encode({ id: note.id, title: note.title, version: note.version, hash: note.hash, _driveBody: 'BODY1', preview: 'full' });
+}

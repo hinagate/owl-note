@@ -11,7 +11,7 @@
 // One file per key, for the reason note-key.js gives one storage item per key: two
 // devices backing up at once can only add files, never overwrite each other's. The key
 // rides in the file's appProperties (private to this app), so one list reads them all.
-import { exportKeyring, importKeyring } from './note-key.js';
+import { exportKeyring, importKeyring, isValidKeyEntry } from './note-key.js';
 import { listAppData, createAppData } from './drive/client.js';
 
 const KIND = 'owl-note-key';
@@ -21,7 +21,7 @@ export async function driveKeys() {
   const keys = {};
   for (const file of await listAppData(`appProperties has { key='owlKind' and value='${KIND}' }`)) {
     const { owlKeyId: id, owlKey: b64 } = file.appProperties || {};
-    if (id && b64 && !keys[id]) keys[id] = b64;
+    if (isValidKeyEntry(id, b64) && !keys[id]) keys[id] = b64;
   }
   return keys;
 }

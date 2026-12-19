@@ -1,5 +1,5 @@
 // src/background/service-worker.js
-import { ensureRoot, isNoteUrl, payloadAt, payloadFromUrl, listNotebooks, createNotebook } from '../lib/bookmarks.js';
+import { allNotes, ensureRoot, isNoteUrl, payloadAt, payloadFromUrl, listNotebooks, createNotebook } from '../lib/bookmarks.js';
 import {
   startSession, appendCues, getSession, getSessionMeta, getSessionTail, patchSession,
   stopSession, clearSession, isSilent,
@@ -11,7 +11,7 @@ import { buildTranscriptNote, cuesToMarkdown } from '../lib/transcript.js';
 import {
   fetchPageText, isYouTubeWatchUrl, pickSubtitleTrack, subtitleCues, subtitleFetchUrl, youtubeSubtitleInfo,
 } from '../lib/youtube-subtitles.js';
-import { decode } from '../lib/codec.js';
+import { decode, noteIdOf } from '../lib/codec.js';
 import { captureFullPage } from '../lib/full-page-capture.js';
 import { captureSmartPage } from '../lib/smart-page-capture.js';
 import { captureSmartSelection } from '../lib/smart-selection-capture.js';
@@ -19,12 +19,13 @@ import { saveBackup, getBackup, fileAbandonedSave } from '../lib/mirror.js';
 import { bookmarkedNoteIds, liveFolderOr } from '../lib/stranded.js';
 import { contentHash, createNote } from '../lib/note.js';
 import { saveNote } from '../lib/save-note.js';
+import { TRASH_ID_KEY, TRASH_TITLE } from '../lib/trash.js';
 import { buildQuickNote } from '../lib/quick-note.js';
 import { withKeepAlive } from '../lib/keepalive.js';
 import * as noteDrive from '../lib/note-drive.js';
 import {
   CAPTURE_TARGET_KEY, FLUSH_OPEN_NOTE_MESSAGE, appendSectionToNote, buildAppendedSection,
-  readCaptureTarget, shortTargetTitle, writeCaptureTarget,
+  normalizeCaptureTarget, readCaptureTarget, shortTargetTitle, writeCaptureTarget,
 } from '../lib/capture-target.js';
 
 const SAVE_SELECTION_ID = 'owl-save-selection';
@@ -80,36 +81,47 @@ function captureTargetMenuSpecs(target) {
   };
 }
 
-export async function syncCaptureTargetMenus(targetArg) {
-  if (!chrome.contextMenus?.update) return;
-  const target = targetArg === undefined ? await readCaptureTarget() : targetArg;
-  const specs = captureTargetMenuSpecs(target);
-  for (const [id, props] of Object.entries(specs)) {
-    try { await chrome.contextMenus.update(id, props); } catch { /* menu not registered yet */ }
-  }
+let menuQueue = Promise.resolve();
+const enqueueMenu = (work) => {
+  const task = menuQueue.catch(() => {}).then(work);
+  menuQueue = task.catch(() => {});
+  return task;
+};
+
+export function syncCaptureTargetMenus(targetArg) {
+  return enqueueMenu(async () => {
+    if (!chrome.contextMenus?.update) return;
+    const target = targetArg !== undefined ? normalizeCaptureTarget(targetArg) : await readCaptureTarget();
+    const specs = captureTargetMenuSpecs(target);
+    for (const [id, props] of Object.entries(specs)) {
+      try { await chrome.contextMenus.update(id, props); } catch { /* menu not registered yet */ }
+    }
+  });
 }
 
-export async function handleInstalled() {
-  await ensureRoot();
-  // create() refuses an id that already exists, which could leave an update with the
-  // previous version's menu.
-  await chrome.contextMenus?.removeAll?.();
-  const target = await readCaptureTarget();
-  const appendSpecs = captureTargetMenuSpecs(target);
-  // These commands are explicit gestures and therefore grant temporary activeTab.
-  chrome.contextMenus?.create({ id: SAVE_SELECTION_ID, title: 'Save selection to OWL-Note', contexts: ['selection'] });
-  chrome.contextMenus?.create({ id: APPEND_SELECTION_ID, ...appendSpecs[APPEND_SELECTION_ID], contexts: ['selection'] });
-  // When several of an extension's items apply, Chrome files them under a submenu titled
-  // with the full store name, which is too long for a right-click menu. Our own single
-  // parent keeps that label short. Transcribe is the only item that applies on a video,
-  // so it stays one click away there.
-  chrome.contextMenus?.create({ id: PAGE_MENU_ID, title: 'OWL-Note', contexts: ['page'] });
-  chrome.contextMenus?.create({ id: CAPTURE_SMART_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Rebuild LLM chat to OWL-Note', contexts: ['page'] });
-  chrome.contextMenus?.create({ id: APPEND_SMART_PAGE_ID, parentId: PAGE_MENU_ID, ...appendSpecs[APPEND_SMART_PAGE_ID], contexts: ['page'] });
-  chrome.contextMenus?.create({ id: CAPTURE_FULL_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Capture entire page to OWL-Note', contexts: ['page'] });
-  chrome.contextMenus?.create({ id: APPEND_FULL_PAGE_ID, parentId: PAGE_MENU_ID, ...appendSpecs[APPEND_FULL_PAGE_ID], contexts: ['page'] });
-  chrome.contextMenus?.create({ id: TRANSCRIBE_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Live Transcription save to OWL-Note', contexts: ['page'] });
-  chrome.contextMenus?.create({ id: TRANSCRIBE_ID, title: 'Live Transcription save to OWL-Note', contexts: ['video'] });
+export function handleInstalled() {
+  return enqueueMenu(async () => {
+    await ensureRoot();
+    // create() refuses an id that already exists, which could leave an update with the
+    // previous version's menu.
+    await chrome.contextMenus?.removeAll?.();
+    const target = await readCaptureTarget();
+    const appendSpecs = captureTargetMenuSpecs(target);
+    // These commands are explicit gestures and therefore grant temporary activeTab.
+    chrome.contextMenus?.create({ id: SAVE_SELECTION_ID, title: 'Save selection to OWL-Note', contexts: ['selection'] });
+    chrome.contextMenus?.create({ id: APPEND_SELECTION_ID, ...appendSpecs[APPEND_SELECTION_ID], contexts: ['selection'] });
+    // When several of an extension's items apply, Chrome files them under a submenu titled
+    // with the full store name, which is too long for a right-click menu. Our own single
+    // parent keeps that label short. Transcribe is the only item that applies on a video,
+    // so it stays one click away there.
+    chrome.contextMenus?.create({ id: PAGE_MENU_ID, title: 'OWL-Note', contexts: ['page'] });
+    chrome.contextMenus?.create({ id: CAPTURE_SMART_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Rebuild LLM chat to OWL-Note', contexts: ['page'] });
+    chrome.contextMenus?.create({ id: APPEND_SMART_PAGE_ID, parentId: PAGE_MENU_ID, ...appendSpecs[APPEND_SMART_PAGE_ID], contexts: ['page'] });
+    chrome.contextMenus?.create({ id: CAPTURE_FULL_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Capture entire page to OWL-Note', contexts: ['page'] });
+    chrome.contextMenus?.create({ id: APPEND_FULL_PAGE_ID, parentId: PAGE_MENU_ID, ...appendSpecs[APPEND_FULL_PAGE_ID], contexts: ['page'] });
+    chrome.contextMenus?.create({ id: TRANSCRIBE_PAGE_ID, parentId: PAGE_MENU_ID, title: 'Live Transcription save to OWL-Note', contexts: ['page'] });
+    chrome.contextMenus?.create({ id: TRANSCRIBE_ID, title: 'Live Transcription save to OWL-Note', contexts: ['video'] });
+  });
 }
 
 export async function handleActionClick(tab) {
@@ -214,30 +226,67 @@ async function requestFlushOpenNote(noteId) {
   }
 }
 
+async function isTrashFolder(folderId, root) {
+  if (!folderId || folderId === root) return false;
+  try {
+    const stored = (await chrome.storage.local.get(TRASH_ID_KEY))[TRASH_ID_KEY];
+    if (stored === folderId) {
+      const [node] = await chrome.bookmarks.get(stored).catch(() => []);
+      if (node && !node.url && node.parentId === root) return true;
+    }
+    const [node] = await chrome.bookmarks.get(folderId).catch(() => []);
+    return !!(node && !node.url && node.parentId === root && node.title === TRASH_TITLE);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveBookmarkTarget(bookmarkId, targetId, fallbackFolderId, root) {
+  const payload = await payloadAt(bookmarkId);
+  if (!payload) return null;
+  const decoded = await decode(payload);
+  if (decoded?.id !== targetId) return null;
+  let note = decoded;
+  if (decoded._driveBody && decoded.body === undefined) {
+    const backup = await getBackup(decoded.id);
+    if (backup?.current?.body !== undefined && backup.current.hash === decoded.hash) {
+      note = { ...backup.current, _driveBody: decoded._driveBody };
+    } else {
+      const full = await decode(await noteDrive.loadNoteBody(decoded._driveBody));
+      note = { ...full, _driveBody: decoded._driveBody };
+    }
+  }
+  const [node] = await chrome.bookmarks.get(bookmarkId).catch(() => []);
+  const folderId = node?.parentId || fallbackFolderId || root;
+  if (await isTrashFolder(folderId, root)) {
+    await writeCaptureTarget(null);
+    throw new Error('The target note is in Trash — restore it or open another note in OWL-Note');
+  }
+  return { note, bookmarkId, folderId };
+}
+
 async function loadTargetNote(target, root) {
   if (target.bookmarkId) {
-    const payload = await payloadAt(target.bookmarkId);
-    if (payload) {
-      const decoded = await decode(payload);
-      if (decoded?.id === target.id) {
-        let note = decoded;
-        if (decoded._driveBody && decoded.body === undefined) {
-          const backup = await getBackup(decoded.id);
-          if (backup?.current?.body !== undefined && backup.current.hash === decoded.hash) {
-            note = { ...backup.current, _driveBody: decoded._driveBody };
-          } else {
-            const full = await decode(await noteDrive.loadNoteBody(decoded._driveBody));
-            note = { ...full, _driveBody: decoded._driveBody };
-          }
-        }
-        const [node] = await chrome.bookmarks.get(target.bookmarkId).catch(() => []);
-        return { note, bookmarkId: target.bookmarkId, folderId: node?.parentId || target.folderId || root };
-      }
-    }
+    const found = await resolveBookmarkTarget(target.bookmarkId, target.id, target.folderId, root);
+    if (found) return found;
   }
   const backup = await getBackup(target.id);
   if (backup?.localOnly && backup.current) {
-    return { note: backup.current, bookmarkId: null, folderId: backup.folderId || target.folderId || root };
+    const folderId = backup.folderId || target.folderId || root;
+    if (await isTrashFolder(folderId, root)) {
+      await writeCaptureTarget(null);
+      throw new Error('The target note is in Trash — restore it or open another note in OWL-Note');
+    }
+    return { note: backup.current, bookmarkId: null, folderId };
+  }
+  // Handle notes promoted from localOnly -> bookmark before owl:captureTarget updated.
+  const entries = await allNotes(root).catch(() => []);
+  for (const entry of entries) {
+    let id = null;
+    try { id = await noteIdOf(entry.payload); } catch { continue; }
+    if (id !== target.id) continue;
+    const found = await resolveBookmarkTarget(entry.bookmarkId, target.id, entry.folderId, root);
+    if (found) return found;
   }
   await writeCaptureTarget(null);
   throw new Error('The target note was deleted — open another note in OWL-Note');
@@ -248,8 +297,10 @@ function appendToTargetNote(payload, noteCreated) {
     const target = await readCaptureTarget();
     if (!target) throw new Error('Open a note in OWL-Note first to append captures');
     await requestFlushOpenNote(target.id);
+    const refreshed = await readCaptureTarget();
+    const activeTarget = refreshed && refreshed.id === target.id ? refreshed : target;
     const root = await ensureRoot();
-    const { note: existing, bookmarkId, folderId } = await loadTargetNote(target, root);
+    const { note: existing, bookmarkId, folderId } = await loadTargetNote(activeTarget, root);
     if (existing.locked) throw new Error('Cannot append to a locked note');
     const updated = appendSectionToNote(existing, payload.section, payload.attachments);
     await noteCreated(updated.id);
@@ -560,7 +611,7 @@ let pendingInterim = null;
 async function keepPendingInterim() {
   const pending = pendingInterim;
   pendingInterim = null;
-  if (pending) await appendCues([{ text: pending.text, videoTime: lastVideoTime, at: pending.at }]);
+  if (pending) await appendCues([{ text: pending.text, videoTime: lastVideoTime, at: pending.at }], undefined, Date.now(), { allowPaused: true });
 }
 let asrStarting = false; // a double-click must not start two readiness checks
 let captureStarting = false; // two ready messages must not mint two streams
@@ -702,9 +753,13 @@ export async function handleTranscribe(info, tab) {
 // asked before the tab's audio is captured — the overlay offers live transcription,
 // parked as an armed start so the activeTab grant from this click carries it.
 async function transcribeFromSubtitles(target) {
+  const armed = await armTranscription(target);
   updateOverlay(target.tabId, { state: 'reading subtitles', text: 'Reading this video’s subtitles…', canSave: false, armed: true });
-  const found = await readVideoSubtitles(target.tabId);
+  const found = await readVideoSubtitles(target.tabId, target.url);
+  const live = await getArmedTranscription();
+  if (!live || live.tabId !== armed.tabId || live.armedAt !== armed.armedAt) return null;
   if (found?.cues.length) {
+    await clearArmedTranscription(target.tabId);
     const startedAt = Date.now();
     const { title, body } = buildTranscriptNote({
       title: target.title,
@@ -717,12 +772,11 @@ async function transcribeFromSubtitles(target) {
     try { await chrome.tabs?.sendMessage?.(target.tabId, { type: 'owl-overlay-close' }); } catch { /* tab gone */ }
     return saveTranscriptNote({ title: title || 'Transcript', body });
   }
-  await armTranscription(target);
   updateOverlay(target.tabId, {
     state: 'no subtitles',
     text: found
       ? 'This video’s subtitles could not be read. Transcribe its speech live instead?'
-      : 'This video has no subtitles. Transcribe its speech live?',
+      : 'This video has no subtitles. Transcribe its speech live instead?',
     canSave: false,
     armed: true,
     offerLive: true,
@@ -732,7 +786,7 @@ async function transcribeFromSubtitles(target) {
 
 // Both steps run in the page's own world: YouTube's player API and its subtitle
 // requests exist only there, and activeTab from this click is what grants it.
-async function readVideoSubtitles(tabId) {
+async function readVideoSubtitles(tabId, pageUrl) {
   try {
     const [{ result: info } = {}] = await chrome.scripting.executeScript({
       target: { tabId }, world: 'MAIN', func: youtubeSubtitleInfo,
@@ -743,7 +797,7 @@ async function readVideoSubtitles(tabId) {
       target: { tabId },
       world: 'MAIN',
       func: fetchPageText,
-      args: [subtitleFetchUrl(picked.track.baseUrl, info.playerUrl, picked.translateTo)],
+      args: [subtitleFetchUrl(picked.track.baseUrl, info.playerUrl, picked.translateTo, pageUrl || 'https://www.youtube.com')],
     });
     const { name, kind } = picked.track;
     const label = kind === 'asr' ? `YouTube auto-generated subtitles (${name})` : `YouTube subtitles: ${name}`;
@@ -1030,25 +1084,30 @@ async function ensureTranscriptsNotebook() {
   }
 }
 
-export async function handleSaveTranscript() {
-  if (!(await getSessionMeta())) return null;
-  await keepPendingInterim();
-  const session = await getSession();
-  await stopSession();
-  await teardownEngines(session.tabId);
-  if (!session.cues?.length) {
-    await clearSession();
-    return null;
-  }
-  const { title, body } = buildTranscriptNote({
-    title: session.title || 'Transcript',
-    url: session.url,
-    cues: session.cues,
-    startedAt: session.startedAt,
-    endedAt: session.endedAt || Date.now(),
-  });
-  // Cleared only once the note is saved: a failed save keeps the session to retry.
-  return saveTranscriptNote({ title: title || 'Transcript', body, onSaved: clearSession });
+let savingTranscript = null;
+export function handleSaveTranscript() {
+  if (savingTranscript) return savingTranscript;
+  savingTranscript = (async () => {
+    if (!(await getSessionMeta())) return null;
+    await keepPendingInterim();
+    const session = await getSession();
+    await stopSession();
+    await teardownEngines(session.tabId);
+    if (!session.cues?.length) {
+      await clearSession();
+      return null;
+    }
+    const { title, body } = buildTranscriptNote({
+      title: session.title || 'Transcript',
+      url: session.url,
+      cues: session.cues,
+      startedAt: session.startedAt,
+      endedAt: session.endedAt || Date.now(),
+    });
+    // Cleared only once the note is saved: a failed save keeps the session to retry.
+    return saveTranscriptNote({ title: title || 'Transcript', body, onSaved: clearSession });
+  })();
+  return savingTranscript.finally(() => { savingTranscript = null; });
 }
 
 // Shared by live sessions and video subtitles. A subtitle save passes no onSaved:
@@ -1146,14 +1205,22 @@ async function applyCaptureStatus(status = {}) {
   return session;
 }
 
-export function handleCaptureMessage(message) {
+async function guardSessionTab(sender, action) {
+  if (sender?.tab?.id != null) {
+    const session = await getSessionMeta();
+    if (session?.tabId != null && sender.tab.id !== session.tabId) return null;
+  }
+  return action();
+}
+
+export function handleCaptureMessage(message, sender = null) {
   switch (message?.type) {
     case 'owl-cue': return appendAsrCues(message.cues);
     case 'owl-interim': return showInterimCaption(message.text);
     case 'owl-capture-status': return applyCaptureStatus(message.status);
-    case 'owl-capture-paused': return patchSession({ state: 'paused' });
-    case 'owl-video-time': lastVideoTime = message.videoTime; return true;
-    case 'owl-overlay-ready': lastVideoTime = message.videoTime; return true;
+    case 'owl-capture-paused': return guardSessionTab(sender, () => patchSession({ state: 'paused' }));
+    case 'owl-video-time': return guardSessionTab(sender, () => { lastVideoTime = message.videoTime; return true; });
+    case 'owl-overlay-ready': return guardSessionTab(sender, () => { lastVideoTime = message.videoTime; return true; });
     case 'owl-native-speech-ready':
       return handleNativeSpeechReady(message.lang, message.sessionToken);
     case 'owl-native-speech-install-required':
@@ -1216,30 +1283,14 @@ async function forgetAppTab() {
 }
 
 export async function focusExistingApp(excludeTabId = null, excludeDocumentId = null) {
-  // Primary path after an app page has launched once: focus its registered tab id.
-  // This works on browsers older than runtime.getContexts (Chrome 116).
-  try {
-    const remembered = (await appTabStore()?.get?.(APP_TAB_KEY))?.[APP_TAB_KEY];
-    if (typeof remembered?.tabId === 'number' && remembered.tabId >= 0 && remembered.tabId !== excludeTabId) {
-      await chrome.tabs.update(remembered.tabId, { active: true });
-      if (typeof remembered.windowId === 'number' && remembered.windowId >= 0) {
-        try { await chrome.windows?.update?.(remembered.windowId, { focused: true }); } catch { /* best-effort */ }
-      }
-      return true;
-    }
-  } catch {
-    await forgetAppTab(); // tab closed or a legacy stored id is no longer valid
-  }
-
-  try {
-    const base = chrome.runtime?.getURL?.('app.html');
-    if (base && chrome.runtime?.getContexts) {
-      // Enumerate our OWN tabs (permission-free) and match app.html — INCLUDING
-      // app.html#<note-hash>, which is what a tab opened on a note keeps for its whole
-      // lifetime (the app deep-links notes via location.hash and never strips it). A
-      // documentUrls:[base] filter would exact-match the full URL spec and MISS those,
-      // spawning a duplicate tab. Prefix-match instead.
+  // Prefer runtime.getContexts (permission-free) whenever available so a tab that
+  // navigated away from app.html to an external website is never focused via stale APP_TAB_KEY.
+  const base = chrome.runtime?.getURL?.('app.html');
+  if (base && typeof chrome.runtime?.getContexts === 'function') {
+    let enumerated = false;
+    try {
       const ctxs = await chrome.runtime.getContexts({ contextTypes: ['TAB'] });
+      enumerated = true;
       const ctx = (ctxs || []).find((c) => typeof c.tabId === 'number' && c.tabId >= 0 && c.tabId !== excludeTabId
         && (!excludeDocumentId || c.documentId !== excludeDocumentId)
         && typeof c.documentUrl === 'string'
@@ -1252,8 +1303,26 @@ export async function focusExistingApp(excludeTabId = null, excludeDocumentId = 
         await rememberAppTab(ctx.tabId, ctx.windowId);
         return true;
       }
+    } catch { /* getContexts/update unavailable or failed — fall back below */ }
+    if (enumerated) {
+      await forgetAppTab();
+      return false;
     }
-  } catch { /* getContexts/update unavailable or failed */ }
+  }
+
+  // Fallback for browsers older than runtime.getContexts (Chrome 116) or if getContexts threw.
+  try {
+    const remembered = (await appTabStore()?.get?.(APP_TAB_KEY))?.[APP_TAB_KEY];
+    if (typeof remembered?.tabId === 'number' && remembered.tabId >= 0 && remembered.tabId !== excludeTabId) {
+      await chrome.tabs.update(remembered.tabId, { active: true });
+      if (typeof remembered.windowId === 'number' && remembered.windowId >= 0) {
+        try { await chrome.windows?.update?.(remembered.windowId, { focused: true }); } catch { /* best-effort */ }
+      }
+      return true;
+    }
+  } catch {
+    await forgetAppTab(); // tab closed or a legacy stored id is no longer valid
+  }
   return false;
 }
 
@@ -1264,7 +1333,7 @@ export function handleRuntimeMessage(message, sender, sendResponse) {
   // Messages we ADDRESSED to the offscreen document are broadcast back to us too.
   if (message?.target === 'offscreen') return undefined;
   if (message && message.type !== APP_OPENED_MESSAGE) {
-    const handled = handleCaptureMessage(message);
+    const handled = handleCaptureMessage(message, sender);
     if (handled !== undefined) {
       // The setup page waits for this acknowledgement before closing itself.
       // Keeping the message port open also keeps the MV3 worker alive while it
@@ -1333,9 +1402,12 @@ export async function handleBookmarkChanged(id, changeInfo) {
   }
 }
 
+const wiredChromes = new WeakSet();
 export function wireEvents() {
   /* eslint-disable no-undef */
   const c = typeof chrome !== 'undefined' ? chrome : undefined;
+  if (c && wiredChromes.has(c)) return;
+  if (c) wiredChromes.add(c);
   c?.runtime?.onInstalled?.addListener(handleInstalled);
   c?.runtime?.onMessage?.addListener(handleRuntimeMessage);
   c?.action?.onClicked?.addListener(handleActionClick);

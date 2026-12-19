@@ -60,10 +60,17 @@ function explain(result) {
     + " language Chrome offers for Live Caption — check chrome://settings/captions.";
 }
 
+let preflightSeq = 0;
+
 async function preflight() {
+  const seq = ++preflightSeq;
   lang = picker.value;
+  availability = 'checking';
+  enable.disabled = true;
   note.classList.remove('warn');
-  availability = await checkNativeSpeechAvailability(Recognition, lang);
+  const next = await checkNativeSpeechAvailability(Recognition, lang);
+  if (seq !== preflightSeq || finished) return;
+  availability = next;
   note.textContent = supported || picker.value !== requested
     ? explain(availability)
     : `Chrome does not list ${requested} for on-device speech — pick a language below.`;

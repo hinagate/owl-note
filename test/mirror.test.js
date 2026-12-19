@@ -96,4 +96,32 @@ describe('mirror', () => {
     expect(await mirror.localOnlyBackups('F2')).toHaveLength(0);
     expect(await mirror.getBackupMeta(big.id)).toBeNull();
   });
+
+  it('returns cloned metadata so caller mutations do not poison subsequent reads', async () => {
+    const n = createNote({
+      body: 'hello',
+      attachments: [{ id: 'a1', name: 'pic.png', mime: 'image/png', dataUri: 'data:image/png;base64,BBBB' }],
+    });
+    await mirror.saveBackup(n, { folderId: 'F1', localOnly: true });
+
+    const meta = await mirror.getBackupMeta(n.id);
+    meta.current.body = 'MUTATED';
+    meta.current.attachments[0].name = 'MUTATED.png';
+    const list = await mirror.localOnlyBackups('F1');
+    list[0].body = 'LIST_MUTATED';
+    list[0].attachments[0].name = 'LIST_MUTATED.png';
+
+    const fresh = await mirror.getBackupMeta(n.id);
+    expect(fresh.current.body).toBe('hello');
+    expect(fresh.current.attachments[0].name).toBe('pic.png');
+  });
+
+  it('setFolder ignores entries that are not localOnly', async () => {
+    const synced = createNote({ body: 'synced note' });
+    await mirror.saveBackup(synced, { folderId: 'F1', localOnly: false });
+    await mirror.setFolder(synced.id, 'F2');
+    const entry = await mirror.getBackup(synced.id);
+    expect(entry.folderId).toBe('F1');
+    expect(entry.localOnly).toBe(false);
+  });
 });

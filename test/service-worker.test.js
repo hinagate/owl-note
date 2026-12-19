@@ -188,6 +188,39 @@ describe('service worker handlers', () => {
     expect(updated.body).toContain('> Beta');
   });
 
+  it('refuses appending to a target note in Trash and clears owl:captureTarget', async () => {
+    const { ensureTrash } = await import('../src/lib/trash.js');
+    const { readCaptureTarget, writeCaptureTarget } = await import('../src/lib/capture-target.js');
+    const root = await bm.ensureRoot();
+    const trashId = await ensureTrash(root);
+    const trashed = createNote({ title: 'Deleted Target', body: 'old' });
+    const bookmarkId = await bm.createNote(trashId, trashed.title, await encode(trashed));
+    await writeCaptureTarget({ id: trashed.id, title: trashed.title, bookmarkId, localOnly: false, folderId: trashId });
+
+    const res = await sw.handleAppendSelection(
+      { menuItemId: 'owl-append-selection', selectionText: 'should not append', pageUrl: 'https://example.com/' },
+      { id: 30, windowId: 1, title: 'Nope', url: 'https://example.com/' },
+    );
+    expect(res).toBeNull();
+    expect(await readCaptureTarget()).toBeNull();
+    const [still] = await bm.allNotes(trashId);
+    expect((await decode(still.payload)).body).toBe('old');
+  });
+
+  it('ignores a stale owl:appTab when runtime.getContexts reports no app tabs open', async () => {
+    await chrome.storage.local.set({ 'owl:appTab': { tabId: 777, windowId: 1 } });
+    chrome.runtime.getContexts = async () => [];
+    const updated = [];
+    const created = [];
+    chrome.tabs.update = async (id, opts) => { updated.push([id, opts]); };
+    chrome.tabs.create = async (opts) => { created.push(opts); };
+
+    await sw.handleActionClick();
+    expect(updated).toEqual([]);
+    expect(created).toHaveLength(1);
+    expect((await chrome.storage.local.get('owl:appTab'))['owl:appTab']).toBeUndefined();
+  });
+
   it('mirrors a note when its bookmark changes', async () => {
     const root = await bm.ensureRoot();
     const note = createNote({ body: 'hello' });

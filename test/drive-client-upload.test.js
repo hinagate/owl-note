@@ -74,4 +74,30 @@ describe('drive/client upload', () => {
     expect(await createPublicShareLink('PDF1')).toBe('https://drive.google.com/viewer');
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
+
+  it('escapes quotes and backslashes in findByHash queries', async () => {
+    let queryUrl = '';
+    global.fetch = vi.fn(async (url) => {
+      queryUrl = String(url);
+      return { ok: true, json: async () => ({ files: [] }) };
+    });
+    await findByHash("a'b\\c");
+    const parsed = new URL(queryUrl);
+    expect(parsed.searchParams.get('q')).toContain("value='a\\'b\\\\c'");
+  });
+
+  it('URL-encodes fileId in getMedia, updateMedia, and deleteFile', async () => {
+    const { getMedia, updateMedia, deleteFile } = await import('../src/lib/drive/client.js');
+    const urls = [];
+    global.fetch = vi.fn(async (url) => {
+      urls.push(String(url));
+      return { ok: true, arrayBuffer: async () => new Uint8Array([1]).buffer, json: async () => ({}) };
+    });
+    await getMedia('id/with?special');
+    await updateMedia('id/with?special', { mime: 'text/plain', bytes: new Uint8Array([1]) });
+    await deleteFile('id/with?special');
+    expect(urls[0]).toContain('/files/id%2Fwith%3Fspecial?alt=media');
+    expect(urls[1]).toContain('/files/id%2Fwith%3Fspecial?uploadType=media');
+    expect(urls[2]).toContain('/files/id%2Fwith%3Fspecial');
+  });
 });

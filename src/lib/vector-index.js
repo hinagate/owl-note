@@ -53,6 +53,7 @@ export function createVectorIndex({
   expectedDimension = EMBEDDING_DIMENSION,
 } = {}) {
   let db = null;
+  let openPromise = null;
   // chunkId -> { noteId, vector: Float32Array } — the search mirror (hot path).
   const chunks = new Map();
   // noteId -> { hash, chunkIds: string[] } — the incremental-diff bookkeeping,
@@ -190,9 +191,34 @@ export function createVectorIndex({
     // call is a no-op (the mirror is already populated).
     async open() {
       if (db) return;
-      db = await openDb();
-      await validateEmbeddingContract();
-      await loadMirror();
+      if (openPromise) return openPromise;
+      openPromise = (async () => {
+        const idb = await openDb();
+        try {
+          db = idb;
+          await validateEmbeddingContract();
+          await loadMirror();
+        } catch (err) {
+          db = null;
+          chunks.clear();
+          notes.clear();
+          try { idb.close?.(); } catch { /* ignore */ }
+          throw err;
+        }
+      })();
+      try {
+        await openPromise;
+      } finally {
+        openPromise = null;
+      }
+    },
+
+    close() {
+      try { db?.close?.(); } catch { /* ignore */ }
+      db = null;
+      openPromise = null;
+      chunks.clear();
+      notes.clear();
     },
 
     // The incremental diff. notes = [{ id, hash, chunks: [{ id, text }] }].

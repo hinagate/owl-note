@@ -40,13 +40,25 @@ export async function unzip(bytes) {
     const extraLen = view.getUint16(p + 30, true);
     const commentLen = view.getUint16(p + 32, true);
     const localOff = view.getUint32(p + 42, true);
+    if (p + 46 + nameLen + extraLen + commentLen > len) {
+      throw new Error('Corrupt zip archive: truncated central directory entry');
+    }
     const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nameLen));
     p += 46 + nameLen + extraLen + commentLen;
     if (name.endsWith('/')) continue; // directory entry
 
+    if (localOff + 30 > len || view.getUint32(localOff, true) !== 0x04034b50) {
+      throw new Error('Corrupt zip archive: invalid local file header');
+    }
     const lNameLen = view.getUint16(localOff + 26, true);
     const lExtraLen = view.getUint16(localOff + 28, true);
     const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    if (dataStart + compSize > len) {
+      throw new Error('Corrupt zip archive: truncated entry');
+    }
+    if (method !== 0 && method !== 8) {
+      throw new Error(`Unsupported zip compression method: ${method}`);
+    }
     const comp = u8.subarray(dataStart, dataStart + compSize);
     const data = method === 0 ? comp.slice() : await inflateRaw(comp);
     out.push({ path: name, bytes: data });

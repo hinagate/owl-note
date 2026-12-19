@@ -114,7 +114,7 @@ export function assembleSmartPage(documentCapture, copiedImages = []) {
     const token = `owl-smart-img:${image.index}`;
     const copied = copiedByIndex.get(image.index);
     if (copied) {
-      markdown = markdown.replaceAll(token, `owl-img:${copied.id}`);
+      markdown = markdown.replace(new RegExp(`owl-smart-img:${image.index}(?!\\d)`, 'g'), `owl-img:${copied.id}`);
       continue;
     }
     const remote = safeRemoteImage(image.src);

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  startSession, appendCues, getSession, getSessionMeta, getSessionTail, stopSession,
+  startSession, patchSession, appendCues, getSession, getSessionMeta, getSessionTail, stopSession,
   clearSession, isSilent, SILENCE_MS, BLOCK_SIZE,
 } from '../src/lib/capture-session.js';
 
@@ -133,5 +133,21 @@ describe('cue storage scales with session length', () => {
     await appendCues(many(BLOCK_SIZE * 2), s, 1);
     await clearSession(s);
     expect(Object.keys(s.data).filter((k) => k.startsWith('owl:capture'))).toEqual([]);
+  });
+
+  it('serializes concurrent appendCues and patchSession calls without losing cues or blocks', async () => {
+    const s = fakeStorage();
+    await startSession({ tabId: 1 }, s, 0);
+    await Promise.all([
+      appendCues(many(BLOCK_SIZE + 5, 0), s, 10),
+      patchSession({ title: 'Renamed', status: { engine: 'live' } }, s),
+      appendCues(many(10, BLOCK_SIZE + 5), s, 20),
+    ]);
+    const session = await getSession(s);
+    expect(session.title).toBe('Renamed');
+    expect(session.status.engine).toBe('live');
+    expect(session.blocks).toBe(1);
+    expect(session.cueCount).toBe(BLOCK_SIZE + 15);
+    expect(session.cues).toHaveLength(BLOCK_SIZE + 15);
   });
 });

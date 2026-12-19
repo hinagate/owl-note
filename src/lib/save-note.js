@@ -6,6 +6,7 @@ import { offloadNote } from './attachment-store.js';
 import { stubForBigNote, deleteNoteBody } from './note-drive.js';
 import { deleteUnreferencedFiles } from './drive-gc.js';
 import { resolveReferencedAttachments } from './attachment-resolver.js';
+import { contentHash } from './note.js';
 
 // Chrome's bookmark sync silently drops bookmarks whose URL is much past ~8 KB,
 // so that — not Chrome's far larger local-bookmark limit — is the real ceiling
@@ -30,13 +31,18 @@ export async function saveNote(note, folderId, existingBookmarkId, offload = off
   // `locked` is attached only to an envelope whose ciphertext this installation
   // cannot open. No caller may turn that placeholder back into note content.
   if (note && note.locked) throw new Error('Cannot save a locked note without its encryption key');
+  if (note && note._driveBody && (note.body === undefined || ('preview' in note && note.hash && contentHash(note.body) !== note.hash))) {
+    throw new Error('Cannot save an unloaded Drive-backed note stub');
+  }
 
   // A copied owl-img/owl-file reference contains only an id. Recover its matching
   // attachment from another note before mirroring, pruning, or Drive offload.
   const completeNote = await resolveAttachments(note);
+  const priorBackup = existingBookmarkId ? await mirror.getBackup(completeNote.id) : null;
   // Capture the note's previously-synced attachment files BEFORE the bookmark is overwritten,
   // so we can delete from Drive any the user has since removed (see the cleanup at the end).
   let prevAtt = [];
+  let prevDecoded = null;
   let existingKeyId = null;
   if (existingBookmarkId) {
     const prevPayload = await bm.payloadAt(existingBookmarkId);
@@ -45,7 +51,13 @@ export async function saveNote(note, folderId, existingBookmarkId, offload = off
     // that nothing would ever refer to — on every attempt.
     if (!prevPayload) throw new Error('This note was deleted');
     try { existingKeyId = await encryptionKeyId(prevPayload); } catch { /* malformed legacy payload: save with the active key */ }
-    try { prevAtt = attachmentFileIds(await decode(prevPayload)); } catch { /* unreadable */ }
+    try {
+      prevDecoded = await decode(prevPayload);
+      prevAtt = attachmentFileIds(prevDecoded);
+    } catch { /* unreadable */ }
+    if (prevDecoded?._driveBody) {
+      prevAtt = [...new Set([...prevAtt, ...attachmentFileIds(priorBackup?.current)])];
+    }
   }
 
   // Durability first — always, with full inline bytes. A NEW note's first copy is not
@@ -55,7 +67,19 @@ export async function saveNote(note, folderId, existingBookmarkId, offload = off
   // device-local note once it is clearly abandoned (mirror.recoverStrandedNotes).
   await mirror.saveBackup(completeNote, existingBookmarkId ? undefined : { pendingFolderId: folderId });
   const toSave = await offload(completeNote); // best-effort Drive offload of attachments (no-op when sync off / on failure)
-  const prevFileId = completeNote._driveBody || null; // a prior Drive-backed body, if this note had one
+  const offloadedById = new Map(((toSave && toSave.attachments) || []).filter((a) => a && a.id).map((a) => [a.id, a]));
+  const hydratedNote = Array.isArray(completeNote.attachments) && offloadedById.size
+    ? {
+      ...completeNote,
+      attachments: completeNote.attachments.map((a) => {
+        const off = a && offloadedById.get(a.id);
+        return off?.driveFileId && !a.driveFileId
+          ? { ...a, driveFileId: off.driveFileId, ...(off.mime && !a.mime ? { mime: off.mime } : {}) }
+          : a;
+      }),
+    }
+    : completeNote;
+  const prevFileId = completeNote._driveBody || prevDecoded?._driveBody || null; // a prior Drive-backed body, if this note had one
   const { _driveBody, ...content } = toSave; // the stored payload never carries the body-pointer
   const encodeOpts = existingKeyId ? { keyId: existingKeyId } : undefined;
   const payload = await encode(content, encodeOpts);
@@ -75,7 +99,10 @@ export async function saveNote(note, folderId, existingBookmarkId, offload = off
       // attachment offload already leaves it. An existing synced note must not fall
       // through: the device-local branch deletes its bookmark, and a passing network error
       // is no reason to take a note off every other device.
-      if (existingBookmarkId) throw err;
+      if (existingBookmarkId) {
+        if (priorBackup) await mirror.restoreBackupEntry?.(completeNote.id, priorBackup);
+        throw err;
+      }
       console.warn('[owl-note] Drive note offload failed — note kept device-local:', err);
       driveFailed = true; // callers must not report this as synced, or as merely too large
     }
@@ -84,12 +111,12 @@ export async function saveNote(note, folderId, existingBookmarkId, offload = off
       let bookmarkId = existingBookmarkId;
       if (bookmarkId) await bm.updateNote(bookmarkId, content.title, stubPayload);
       else bookmarkId = await bm.createNote(folderId, content.title, stubPayload);
-      await mirror.saveBackup(completeNote, { localOnly: false });
+      await mirror.saveBackup(hydratedNote, { localOnly: false });
       driveBody = big.fileId;
       result = { bookmarkId, status: 'synced' };
     } else {
+      await mirror.saveBackup(hydratedNote, { folderId, localOnly: true });
       if (existingBookmarkId) await bm.deleteNote(existingBookmarkId);
-      await mirror.saveBackup(completeNote, { folderId, localOnly: true });
       result = { bookmarkId: null, status: 'capped', ...(driveFailed ? { driveFailed: true } : {}) };
     }
   } else {
@@ -100,8 +127,8 @@ export async function saveNote(note, folderId, existingBookmarkId, offload = off
     driveBody = null;
     // The local copy must not point at the old body either: the cleanup below treats any
     // note that still refers to a file as a reason to keep it.
-    const { _driveBody: _oldBody, ...inBookmark } = completeNote;
-    await mirror.saveBackup(prevFileId ? inBookmark : completeNote, { localOnly: false });
+    const { _driveBody: _oldBody, ...inBookmark } = hydratedNote;
+    await mirror.saveBackup(prevFileId ? inBookmark : hydratedNote, { localOnly: false });
     // One try, never queued for later: until sync catches up, another device may still
     // have this note over the cap and be updating this very file. A failed delete (offline)
     // leaves the file in Drive rather than risk deleting that copy.
@@ -125,7 +152,7 @@ export async function saveNote(note, folderId, existingBookmarkId, offload = off
   // new Drive file on every later save (the earlier ones were left behind), and a note
   // that shrank back into its bookmark kept pointing at the file just deleted, so growing
   // it again failed to save every time.
-  const saved = { ...completeNote };
+  const saved = { ...hydratedNote };
   if (driveBody) saved._driveBody = driveBody;
   else delete saved._driveBody;
   return { ...result, note: saved };

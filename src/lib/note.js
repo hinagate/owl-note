@@ -1,7 +1,8 @@
 export function contentHash(str) {
+  const s = String(str ?? '');
   let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
     h1 = Math.imul(h1 ^ ch, 2654435761);
     h2 = Math.imul(h2 ^ ch, 1597334677);
   }
@@ -40,7 +41,7 @@ export function withUpdatedBody(note, body, attachments) {
     attachments,
     title: extractTitle(body),
     updated: Date.now(),
-    version: note.version + 1,
+    version: (Number(note?.version) || 0) + 1,
     hash: contentHash(body),
   };
 }
@@ -48,14 +49,15 @@ export function withUpdatedBody(note, body, attachments) {
 // Like withUpdatedBody but the title is explicit (user-edited) rather than
 // derived from the body. A blank title falls back to the extracted heading.
 export function withUpdatedContent(note, { title, body, attachments }) {
+  const nextBody = body ?? note?.body ?? '';
   return {
     ...note,
-    body,
+    body: nextBody,
     attachments: attachments ?? note.attachments,
-    title: (typeof title === 'string' && title.trim()) ? title : extractTitle(body),
+    title: (typeof title === 'string' && title.trim()) ? title : extractTitle(nextBody),
     updated: Date.now(),
-    version: note.version + 1,
-    hash: contentHash(body),
+    version: (Number(note?.version) || 0) + 1,
+    hash: contentHash(nextBody),
   };
 }
 

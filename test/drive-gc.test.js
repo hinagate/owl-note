@@ -100,4 +100,12 @@ describe('drive-gc', () => {
     await deleteUnreferencedFiles([]);
     expect(client.deleteFile).not.toHaveBeenCalled();
   });
+
+  it('drops 404/410 stubBodyFileIds from pending cleanup instead of retrying forever', async () => {
+    client.getMedia.mockRejectedValueOnce(new Error('Drive API 404 for https://www.googleapis.com/drive/v3/files/GONE_BODY'));
+    const res = await deleteUnreferencedFiles([], { stubBodyFileIds: ['GONE_BODY'] });
+    expect(res).toEqual({ deleted: 0, pending: 0 });
+    expect((await chrome.storage.local.get(DRIVE_CLEANUP_PENDING_KEY))[DRIVE_CLEANUP_PENDING_KEY]).toBeUndefined();
+    expect(client.deleteFile).not.toHaveBeenCalled();
+  });
 });
