@@ -668,7 +668,10 @@ export function renderEditor(
   // rather than kept here — this editor is rebuilt on every note switch.
   const zoomBar = createZoomBar(preview, content, {
     value: previewZoom?.value,
-    onChange: (zoom) => previewZoom?.onChange?.(zoom),
+    onChange: (zoom) => {
+      previewZoom?.onChange?.(zoom);
+      refitAutoTables();
+    },
   });
 
   // Preview image lightbox. Event delegation on `content` survives every Markdown
@@ -1515,6 +1518,532 @@ export function renderEditor(
     backdrop.scrollLeft = ta.scrollLeft;
   }
 
+  // Remember dragged and auto-fitted preview table state across live refreshes of this note.
+  const tableWidths = new Map();
+  const tableColWidths = new Map();
+  const tableZooms = new Map();
+  const tableMargins = new Map();
+  const tableAutoFit = new Set();
+  const autoFitRunners = new Map();
+  const MIN_TABLE_WIDTH = 240;
+  const MIN_COL_WIDTH = 48;
+  const AUTO_COL_MIN = 64;
+  const AUTO_COL_CAP = 320;
+  const MIN_AUTO_ZOOM = 0.55;
+  const AUTO_EDGE_MARGIN = 10;
+  const SCROLL_PAD_RIGHT = 2;
+  const HEADER_PEEK_HOLD_MS = 180;
+  const HEADER_PEEK_MOVE_PX = 6;
+  let dismissHeaderPeek = null;
+
+  function refitAutoTables() {
+    if (destroyed || !tableAutoFit.size) return;
+    for (const idx of tableAutoFit) autoFitRunners.get(idx)?.();
+  }
+
+  let lastPreviewWidth = 0;
+  const tableFitRO = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => {
+      const w = preview.clientWidth || 0;
+      if (w > 0 && w !== lastPreviewWidth) {
+        lastPreviewWidth = w;
+        refitAutoTables();
+      }
+    })
+    : null;
+  tableFitRO?.observe(preview);
+
+  function applyPreviewColWidths(table, colWidths) {
+    let colgroup = table.querySelector(':scope > colgroup.preview-table-cols');
+    if (!colWidths || !colWidths.length) {
+      colgroup?.remove();
+      table.style.tableLayout = '';
+      table.style.width = '';
+      return;
+    }
+    if (!colgroup) {
+      colgroup = document.createElement('colgroup');
+      colgroup.className = 'preview-table-cols';
+      table.insertBefore(colgroup, table.firstChild);
+    }
+    while (colgroup.children.length < colWidths.length) colgroup.appendChild(document.createElement('col'));
+    while (colgroup.children.length > colWidths.length) colgroup.lastChild.remove();
+    let total = 0;
+    colWidths.forEach((w, i) => {
+      const clamped = Math.round(Math.max(MIN_COL_WIDTH, w));
+      colgroup.children[i].style.width = `${clamped}px`;
+      total += clamped;
+    });
+    table.style.tableLayout = 'fixed';
+    table.style.width = `${total}px`;
+  }
+
+  function decoratePreviewTables(rootEl) {
+    dismissHeaderPeek?.();
+    autoFitRunners.clear();
+    const tables = [...rootEl.querySelectorAll('table')];
+    tables.forEach((table, index) => {
+      if (table.closest('.preview-table-frame')) return;
+      const frame = document.createElement('div');
+      frame.className = 'preview-table-frame';
+      const scroll = document.createElement('div');
+      scroll.className = 'preview-table-scroll';
+      table.parentNode.insertBefore(frame, table);
+      scroll.appendChild(table);
+      frame.appendChild(scroll);
+
+      // Top-left Auto-fit button: reclaims side margins, balances column widths, and
+      // applies table-only zoom if needed so wide tables fit the preview panel cleanly.
+      const fitBtn = document.createElement('button');
+      fitBtn.type = 'button';
+      fitBtn.className = 'preview-table-fit';
+      fitBtn.setAttribute('aria-pressed', 'false');
+      fitBtn.setAttribute('aria-label', 'Auto-fit table to panel');
+      fitBtn.title = 'Auto-fit table to panel';
+      fitBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3v10M14 3v10M5 8h6M7 6L5 8l2 2M9 6l2 2-2 2"/></svg>';
+      frame.appendChild(fitBtn);
+
+      const handle = document.createElement('div');
+      handle.className = 'preview-table-resize';
+      handle.setAttribute('role', 'separator');
+      handle.setAttribute('aria-orientation', 'vertical');
+      handle.setAttribute('aria-label', 'Drag to resize table width');
+      handle.title = 'Drag to resize table width (double-click to reset)';
+      frame.appendChild(handle);
+
+      // .preview-content scales with CSS `zoom` (e.g. 75%), so getBoundingClientRect()
+      // and pointer clientX are in viewport pixels while style.width/left are in local
+      // pre-zoom CSS pixels. Measuring rect/offsetWidth handles Chromium's zoom scaling
+      // exactly and falls back to zoomBar.getZoom() in jsdom where offsetWidth is 0.
+      const getFrameScale = () => {
+        if (frame.offsetWidth > 0) {
+          const rectW = frame.getBoundingClientRect().width;
+          if (rectW > 0) return rectW / frame.offsetWidth;
+        }
+        return zoomBar.getZoom() || 1;
+      };
+      const getTableScale = () => {
+        const frameScale = getFrameScale();
+        const tz = tableZooms.get(index) || 1;
+        if (table.offsetWidth > 0) {
+          const rectW = table.getBoundingClientRect().width;
+          if (rectW > 0) return rectW / table.offsetWidth;
+        }
+        return frameScale * tz;
+      };
+
+      // Full-height column guide line rendered on the frame so it spans every row,
+      // not just the header cell, and is never clipped by overflow-x scrolling.
+      const colGuide = document.createElement('div');
+      colGuide.className = 'preview-col-guide';
+      colGuide.setAttribute('aria-hidden', 'true');
+      frame.appendChild(colGuide);
+      let activeColDrag = null;
+      const showColGuide = (colHandle) => {
+        const scale = getFrameScale();
+        const frameRect = frame.getBoundingClientRect();
+        const handleRect = colHandle.getBoundingClientRect();
+        const x = Math.round(((handleRect.left + (handleRect.width / 2)) - frameRect.left) / scale - 1);
+        const frameLocalW = frameRect.width / scale;
+        if (frameLocalW > 0 && (x < 0 || x > frameLocalW)) {
+          colGuide.classList.remove('is-visible');
+          return;
+        }
+        colGuide.style.left = `${x}px`;
+        colGuide.classList.add('is-visible');
+      };
+      const hideColGuide = () => {
+        if (!activeColDrag) colGuide.classList.remove('is-visible');
+      };
+      scroll.addEventListener('scroll', () => {
+        if (activeColDrag) showColGuide(activeColDrag);
+        else hideColGuide();
+      }, { passive: true });
+
+      const headerRow = table.querySelector('thead tr') || table.querySelector('tr');
+      const headerCells = headerRow ? [...headerRow.children].filter((el) => el.tagName === 'TH' || el.tagName === 'TD') : [];
+
+      const applyFrameWidth = (w) => {
+        frame.style.width = `${w}px`;
+        frame.style.maxWidth = 'none';
+        frame.classList.add('is-resized');
+      };
+
+      const syncFitButton = () => {
+        const active = tableAutoFit.has(index);
+        frame.classList.toggle('is-auto-fit', active);
+        fitBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        fitBtn.title = active ? 'Reset table auto-fit' : 'Auto-fit table to panel';
+        fitBtn.setAttribute('aria-label', fitBtn.title);
+      };
+
+      const resetTableLayout = () => {
+        tableAutoFit.delete(index);
+        tableWidths.delete(index);
+        tableColWidths.delete(index);
+        tableZooms.delete(index);
+        tableMargins.delete(index);
+        applyPreviewColWidths(table, null);
+        table.style.zoom = '';
+        frame.style.width = '';
+        frame.style.maxWidth = '';
+        frame.style.marginLeft = '';
+        frame.classList.remove('is-resized', 'is-auto-fit');
+        syncFitButton();
+      };
+
+      const applyAutoFit = () => {
+        const pageScale = getFrameScale();
+        const paneStyle = getComputedStyle(preview);
+        const padLeft = parseFloat(paneStyle.paddingLeft) || 0;
+        const paneWidth = preview.clientWidth || 0;
+        const isTopLevel = frame.parentElement === rootEl;
+        const reclaimLeft = isTopLevel ? Math.max(0, padLeft - AUTO_EDGE_MARGIN) : 0;
+        const marginLeft = reclaimLeft > 0 ? `-${Math.round(reclaimLeft / pageScale)}px` : '';
+        const targetViewportW = paneWidth > 0
+          ? Math.max(MIN_TABLE_WIDTH, paneWidth - (AUTO_EDGE_MARGIN * 2))
+          : Math.max(MIN_TABLE_WIDTH, frame.getBoundingClientRect().width || 740);
+        const targetFrameLocal = Math.round(targetViewportW / pageScale);
+        const innerAvail = Math.max(MIN_TABLE_WIDTH, targetFrameLocal - SCROLL_PAD_RIGHT);
+
+        frame.classList.add('is-auto-fit', 'is-resized');
+        frame.style.marginLeft = marginLeft;
+        frame.style.width = `${targetFrameLocal}px`;
+        frame.style.maxWidth = 'none';
+        tableMargins.set(index, marginLeft);
+        tableWidths.set(index, targetFrameLocal);
+
+        // Measure natural single-line column widths in one layout pass, cap wide prose
+        // columns so narrow label/time columns stay readable, then fit to the panel.
+        applyPreviewColWidths(table, null);
+        table.style.zoom = '';
+        frame.classList.add('is-measuring-fit');
+        const rawCols = headerCells.map((hc) => hc.getBoundingClientRect().width / pageScale);
+        frame.classList.remove('is-measuring-fit');
+
+        if (rawCols.length && rawCols.some((w) => w > 0)) {
+          const cols = rawCols.map((w) => Math.round(Math.min(AUTO_COL_CAP, Math.max(AUTO_COL_MIN, w))));
+          const sum = cols.reduce((a, b) => a + b, 0);
+          let fitZoom = 1;
+
+          if (sum < innerAvail) {
+            let extra = innerAvail - sum;
+            const needs = rawCols.map((raw, i) => Math.max(0, Math.round(raw) - cols[i]));
+            const totalNeed = needs.reduce((a, b) => a + b, 0);
+            if (totalNeed > 0) {
+              const give = Math.min(extra, totalNeed);
+              needs.forEach((n, i) => {
+                if (n > 0) cols[i] += Math.round((n / totalNeed) * give);
+              });
+              extra = innerAvail - cols.reduce((a, b) => a + b, 0);
+            }
+            if (extra > 0) {
+              const curSum = cols.reduce((a, b) => a + b, 0) || 1;
+              cols.forEach((w, i) => {
+                cols[i] += Math.floor((w / curSum) * extra);
+              });
+              const rem = innerAvail - cols.reduce((a, b) => a + b, 0);
+              if (rem > 0) cols[cols.length - 1] += rem;
+            }
+          } else if (sum > innerAvail) {
+            fitZoom = Math.max(MIN_AUTO_ZOOM, Math.floor((innerAvail / sum) * 1000) / 1000);
+          }
+
+          tableColWidths.set(index, cols);
+          applyPreviewColWidths(table, cols);
+          if (fitZoom < 0.999) {
+            table.style.zoom = String(fitZoom);
+            tableZooms.set(index, fitZoom);
+          } else {
+            table.style.zoom = '';
+            tableZooms.delete(index);
+          }
+        } else {
+          tableColWidths.delete(index);
+          tableZooms.delete(index);
+        }
+        syncFitButton();
+      };
+
+      autoFitRunners.set(index, applyAutoFit);
+
+      fitBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+      fitBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (tableAutoFit.has(index)) {
+          resetTableLayout();
+        } else {
+          tableAutoFit.add(index);
+          applyAutoFit();
+        }
+      });
+
+      const computeMaxWidth = (scale) => {
+        const paneStyle = getComputedStyle(preview);
+        const padX = (parseFloat(paneStyle.paddingLeft) || 0) + (parseFloat(paneStyle.paddingRight) || 0);
+        const reclaimed = Math.abs(parseFloat(frame.style.marginLeft) || 0);
+        const paneInner = (((preview.clientWidth || 0) - padX - 4) / scale) + reclaimed;
+        return paneInner >= MIN_TABLE_WIDTH ? paneInner : 2400;
+      };
+
+      if (tableAutoFit.has(index)) {
+        applyAutoFit();
+      } else {
+        const savedMargin = tableMargins.get(index);
+        if (savedMargin) frame.style.marginLeft = savedMargin;
+        const savedZoom = tableZooms.get(index);
+        if (Number.isFinite(savedZoom) && savedZoom > 0 && savedZoom < 1) {
+          table.style.zoom = String(savedZoom);
+        }
+        const savedCols = tableColWidths.get(index);
+        if (Array.isArray(savedCols) && savedCols.length === headerCells.length) {
+          applyPreviewColWidths(table, savedCols);
+        }
+        const savedWidth = tableWidths.get(index);
+        if (Number.isFinite(savedWidth) && savedWidth >= MIN_TABLE_WIDTH) {
+          applyFrameWidth(savedWidth);
+        }
+        syncFitButton();
+      }
+
+      // Column-border resize handles on every column except the last (whose right edge
+      // is the table-width handle).
+      for (let colIndex = 0; colIndex < headerCells.length - 1; colIndex++) {
+        const cell = headerCells[colIndex];
+        cell.classList.add('preview-table-col-host');
+        const colHandle = document.createElement('div');
+        colHandle.className = 'preview-col-resize';
+        colHandle.setAttribute('role', 'separator');
+        colHandle.setAttribute('aria-orientation', 'vertical');
+        colHandle.setAttribute('aria-label', 'Drag to resize column width');
+        colHandle.title = 'Drag to resize column width (double-click to reset)';
+        cell.appendChild(colHandle);
+
+        colHandle.addEventListener('pointerenter', () => showColGuide(colHandle));
+        colHandle.addEventListener('pointerleave', () => hideColGuide());
+
+        colHandle.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const frameScale = getFrameScale();
+          const tableScale = getTableScale();
+          const tableZoom = tableScale / frameScale;
+          const startX = e.clientX;
+          const startCols = headerCells.map((hc) => {
+            const rawW = hc.getBoundingClientRect().width / tableScale;
+            return Math.max(MIN_COL_WIDTH, Math.round(rawW) || hc.offsetWidth || 120);
+          });
+          const maxWidth = computeMaxWidth(frameScale);
+          tableAutoFit.delete(index);
+          syncFitButton();
+          activeColDrag = colHandle;
+          frame.classList.add('is-resizing');
+          cell.classList.add('is-col-resizing');
+          showColGuide(colHandle);
+
+          const onMove = (ev) => {
+            const nextCols = [...startCols];
+            nextCols[colIndex] = Math.round(Math.max(MIN_COL_WIDTH, startCols[colIndex] + ((ev.clientX - startX) / tableScale)));
+            tableColWidths.set(index, nextCols);
+            applyPreviewColWidths(table, nextCols);
+            const totalInFrame = nextCols.reduce((sum, w) => sum + w, 0) * tableZoom;
+            const nextFrameWidth = Math.round(Math.min(maxWidth, Math.max(MIN_TABLE_WIDTH, totalInFrame + SCROLL_PAD_RIGHT)));
+            tableWidths.set(index, nextFrameWidth);
+            applyFrameWidth(nextFrameWidth);
+            showColGuide(colHandle);
+          };
+          const onUp = () => {
+            activeColDrag = null;
+            frame.classList.remove('is-resizing');
+            cell.classList.remove('is-col-resizing');
+            hideColGuide();
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        });
+
+        colHandle.addEventListener('dblclick', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          tableAutoFit.delete(index);
+          tableColWidths.delete(index);
+          tableZooms.delete(index);
+          table.style.zoom = '';
+          applyPreviewColWidths(table, null);
+          syncFitButton();
+        });
+      }
+
+      handle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const frameScale = getFrameScale();
+        const tableScale = getTableScale();
+        const tableZoom = tableScale / frameScale;
+        const startX = e.clientX;
+        const rawW = (frame.getBoundingClientRect().width || table.getBoundingClientRect().width) / frameScale;
+        const startWidth = Math.round(rawW) || frame.offsetWidth || MIN_TABLE_WIDTH;
+        const startCols = tableColWidths.get(index)?.slice() || null;
+        const startColsSum = startCols ? startCols.reduce((sum, w) => sum + w, 0) : 0;
+        const maxWidth = computeMaxWidth(frameScale);
+        tableAutoFit.delete(index);
+        syncFitButton();
+        frame.classList.add('is-resizing', 'is-table-resizing');
+
+        const onMove = (ev) => {
+          const nextWidth = Math.round(Math.min(maxWidth, Math.max(MIN_TABLE_WIDTH, startWidth + ((ev.clientX - startX) / frameScale))));
+          applyFrameWidth(nextWidth);
+          tableWidths.set(index, nextWidth);
+          if (startCols && startColsSum > 0) {
+            const targetColsSum = Math.max(MIN_COL_WIDTH * startCols.length, (nextWidth - SCROLL_PAD_RIGHT) / tableZoom);
+            const ratio = targetColsSum / startColsSum;
+            const scaled = startCols.map((w) => Math.max(MIN_COL_WIDTH, Math.round(w * ratio)));
+            tableColWidths.set(index, scaled);
+            applyPreviewColWidths(table, scaled);
+          }
+        };
+        const onUp = () => {
+          frame.classList.remove('is-resizing', 'is-table-resizing');
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
+
+      handle.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        resetTableLayout();
+      });
+
+      // Press and hold left mouse button inside a scrolled long table to peek at its
+      // header columns aligned directly above the current rows. Moving past 6px before
+      // the hold fires cancels it so normal drag text-selection works untouched.
+      const thead = table.querySelector('thead');
+      const tbody = table.querySelector('tbody');
+      if (thead && tbody) {
+        tbody.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0) return;
+          if (e.target.closest('a, button, img, input, textarea, select, .preview-col-resize, .preview-table-resize, .preview-table-fit')) return;
+          const previewRect = preview.getBoundingClientRect();
+          const theadRect = thead.getBoundingClientRect();
+          // Only needed when the real header has scrolled (partially or fully) off the top.
+          if (theadRect.top >= previewRect.top - 4) return;
+
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const activeCell = e.target.closest('td, th');
+          const activeColIndex = activeCell ? activeCell.cellIndex : -1;
+          let peekEl = null;
+          let peekTable = null;
+          let peekScale = 1;
+          let holdTimer = null;
+
+          const positionPeek = () => {
+            if (!peekEl || !peekTable) return;
+            const pRect = preview.getBoundingClientRect();
+            const hRect = thead.getBoundingClientRect();
+            const tRect = table.getBoundingClientRect();
+            const sRect = scroll.getBoundingClientRect();
+            if (hRect.top >= pRect.top - 4 || tRect.bottom <= pRect.top) {
+              peekEl.classList.remove('is-visible');
+              return;
+            }
+            const clipLeft = Math.max(pRect.left, sRect.left);
+            const clipRight = Math.min(pRect.right, sRect.right);
+            const clipWidth = Math.max(0, clipRight - clipLeft);
+            peekEl.style.left = `${Math.round(clipLeft)}px`;
+            peekEl.style.top = `${Math.round(pRect.top + 4)}px`;
+            peekEl.style.width = `${Math.round(clipWidth)}px`;
+            peekTable.style.transform = `translateX(${Math.round((tRect.left - clipLeft) / peekScale)}px)`;
+            peekEl.classList.add('is-visible');
+          };
+
+          const cleanup = () => {
+            clearTimeout(holdTimer);
+            holdTimer = null;
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', cleanup);
+            window.removeEventListener('pointercancel', cleanup);
+            window.removeEventListener('blur', cleanup);
+            preview.removeEventListener('scroll', positionPeek);
+            scroll.removeEventListener('scroll', positionPeek);
+            if (peekEl) {
+              peekEl.remove();
+              peekEl = null;
+              peekTable = null;
+            }
+            if (dismissHeaderPeek === cleanup) dismissHeaderPeek = null;
+          };
+
+          const showPeek = () => {
+            if (destroyed) return;
+            dismissHeaderPeek?.();
+            dismissHeaderPeek = cleanup;
+
+            const scale = getTableScale();
+            peekScale = scale || 1;
+            const liveHeads = [...thead.querySelectorAll('tr:first-child > th, tr:first-child > td')];
+            const colWidths = liveHeads.map((hc) => Math.max(MIN_COL_WIDTH, Math.round(hc.getBoundingClientRect().width / scale) || hc.offsetWidth || 100));
+            const totalLocal = colWidths.reduce((a, b) => a + b, 0);
+
+            peekEl = document.createElement('div');
+            peekEl.className = 'preview-table-header-peek';
+            if (frame.classList.contains('is-auto-fit')) peekEl.classList.add('is-auto-fit');
+            peekEl.setAttribute('aria-hidden', 'true');
+
+            peekTable = document.createElement('table');
+            peekTable.style.tableLayout = 'fixed';
+            peekTable.style.width = `${totalLocal}px`;
+            if (Math.abs(scale - 1) > 0.001) peekTable.style.zoom = String(Number(scale.toFixed(3)));
+
+            const cg = document.createElement('colgroup');
+            colWidths.forEach((w) => {
+              const col = document.createElement('col');
+              col.style.width = `${w}px`;
+              cg.appendChild(col);
+            });
+            peekTable.appendChild(cg);
+
+            const clonedHead = thead.cloneNode(true);
+            clonedHead.querySelectorAll('.preview-col-resize').forEach((el) => el.remove());
+            if (activeColIndex >= 0) {
+              const targetTh = clonedHead.querySelectorAll('tr:first-child > th, tr:first-child > td')[activeColIndex];
+              targetTh?.classList.add('is-peek-active');
+            }
+            peekTable.appendChild(clonedHead);
+            peekEl.appendChild(peekTable);
+            preview.appendChild(peekEl);
+            positionPeek();
+            preview.addEventListener('scroll', positionPeek, { passive: true });
+            scroll.addEventListener('scroll', positionPeek, { passive: true });
+          };
+
+          const onMove = (ev) => {
+            if (peekEl) return; // already showing — keep visible until release
+            if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > HEADER_PEEK_MOVE_PX) cleanup();
+          };
+
+          holdTimer = setTimeout(showPeek, HEADER_PEEK_HOLD_MS);
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', cleanup);
+          window.addEventListener('pointercancel', cleanup);
+          window.addEventListener('blur', cleanup);
+        });
+      }
+    });
+  }
+
   const refresh = () => {
     // What each diagram showed before this rebuild: a diagram being typed into keeps
     // that drawing until its new one is ready (decorateMermaid's `previous`).
@@ -1544,6 +2073,7 @@ export function renderEditor(
     // a diagram seen before appears at once, a new one fills in when it is ready.
     decorateMermaid(content, { enlargeable: true, live: true, previous: previousDiagrams }).catch(() => {});
     decorateCodeBlocks(content);
+    decoratePreviewTables(bodyEl);
     wireFileLinks(content);
     decoratePreviewImages(content);
     // Last of the decorators: it rewrites text nodes, so everything that looks for
@@ -2148,6 +2678,8 @@ export function renderEditor(
       clearRevealed();
       clearMirror();
       revealRO?.disconnect();
+      tableFitRO?.disconnect();
+      dismissHeaderPeek?.();
       clearTimeout(editHintTimer);
       document.removeEventListener('pointerdown', onHintPointerDown, true);
       document.removeEventListener('focusin', onHintFocusIn, true);

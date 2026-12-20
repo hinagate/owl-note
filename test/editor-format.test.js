@@ -571,4 +571,221 @@ describe('deleting a table column', () => {
     typeBody(ta, '| a | b |\n| --- | --- | --- |\n| 1 | 2 | keep |', 3);
     expect(ta.value.split('\n')[2]).toBe('| 1 | 2 | keep |');
   });
+
+  it('wraps preview tables in a resizable frame, preserves width across refresh, and resets on double-click', () => {
+    const editor = render({ body: '| Col A | Col B |\n| --- | --- |\n| 1 | 2 |' });
+    const frame = document.querySelector('.preview-body .preview-table-frame');
+    const handle = frame.querySelector('.preview-table-resize');
+    const table = frame.querySelector('.preview-table-scroll > table');
+    expect(frame).toBeTruthy();
+    expect(handle).toBeTruthy();
+    expect(table).toBeTruthy();
+    // Single direct child inside .preview-body keeps blockRanges indexing intact.
+    expect(document.querySelector('.preview-body').children).toHaveLength(1);
+
+    // Drag wider from a mocked 600px start width by +220px -> 820px (jsdom clientWidth is 0 -> maxWidth 2400).
+    frame.getBoundingClientRect = () => ({ width: 600, height: 120, top: 0, left: 0, right: 600, bottom: 120 });
+    const pointer = (type, clientX) => new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX });
+    handle.dispatchEvent(pointer('pointerdown', 600));
+    window.dispatchEvent(pointer('pointermove', 820));
+    window.dispatchEvent(pointer('pointerup', 820));
+
+    expect(frame.style.width).toBe('820px');
+    expect(frame.style.maxWidth).toBe('none');
+    expect(frame.classList.contains('is-resized')).toBe(true);
+
+    // Refreshing the preview preserves the dragged width for this note.
+    editor.refresh();
+    const afterRefresh = document.querySelector('.preview-body .preview-table-frame');
+    expect(afterRefresh.style.width).toBe('820px');
+    expect(afterRefresh.style.maxWidth).toBe('none');
+
+    // Double-clicking the handle resets width to default.
+    afterRefresh.querySelector('.preview-table-resize').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    expect(afterRefresh.style.width).toBe('');
+    expect(afterRefresh.style.maxWidth).toBe('');
+    expect(afterRefresh.classList.contains('is-resized')).toBe(false);
+  });
+
+  it('resizes individual columns by dragging header borders, persists across refresh, and resets on double-click', () => {
+    const editor = render({ body: '| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |' });
+    const frame = document.querySelector('.preview-body .preview-table-frame');
+    const ths = [...frame.querySelectorAll('thead th')];
+    expect(ths).toHaveLength(3);
+    // Handles on first two columns only; the last column edge uses the table-width handle.
+    const handles = [...frame.querySelectorAll('.preview-col-resize')];
+    expect(handles).toHaveLength(2);
+
+    ths.forEach((th, i) => {
+      th.getBoundingClientRect = () => ({ width: 150, height: 32, top: 0, left: i * 150, right: (i + 1) * 150, bottom: 32 });
+    });
+    const pointer = (type, clientX) => new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX });
+    const guide = frame.querySelector('.preview-col-guide');
+    expect(guide).toBeTruthy();
+    handles[0].dispatchEvent(pointer('pointerdown', 150));
+    expect(guide.classList.contains('is-visible')).toBe(true);
+    window.dispatchEvent(pointer('pointermove', 250));
+    window.dispatchEvent(pointer('pointerup', 250));
+    expect(guide.classList.contains('is-visible')).toBe(false);
+
+    const table = frame.querySelector('table');
+    const cols = [...table.querySelectorAll('colgroup.preview-table-cols > col')];
+    expect(cols.map((c) => c.style.width)).toEqual(['250px', '150px', '150px']);
+    expect(table.style.tableLayout).toBe('fixed');
+    expect(table.style.width).toBe('550px');
+
+    // Refresh preserves column widths.
+    editor.refresh();
+    const afterRefresh = document.querySelector('.preview-body .preview-table-frame');
+    const afterCols = [...afterRefresh.querySelectorAll('colgroup.preview-table-cols > col')];
+    expect(afterCols.map((c) => c.style.width)).toEqual(['250px', '150px', '150px']);
+
+    // Double-clicking a column handle resets column widths while leaving table frame intact.
+    afterRefresh.querySelector('.preview-col-resize').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    const resetTable = afterRefresh.querySelector('table');
+    expect(resetTable.querySelector('colgroup.preview-table-cols')).toBeNull();
+    expect(resetTable.style.tableLayout).toBe('');
+    expect(resetTable.style.width).toBe('');
+  });
+
+  it('scales column guide position and drag deltas accurately when preview zoom is 75%', () => {
+    render({ body: '| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |', previewZoom: { value: 0.75 } });
+    const frame = document.querySelector('.preview-body .preview-table-frame');
+    const ths = [...frame.querySelectorAll('thead th')];
+    const handles = [...frame.querySelectorAll('.preview-col-resize')];
+    const guide = frame.querySelector('.preview-col-guide');
+
+    // Simulate Chromium at 75% zoom: local widths are 200px each (total 600px),
+    // so viewport getBoundingClientRect() widths are 150px each (total 450px).
+    frame.getBoundingClientRect = () => ({ width: 450, height: 150, top: 0, left: 20, right: 470, bottom: 150 });
+    ths.forEach((th, i) => {
+      th.getBoundingClientRect = () => ({ width: 150, height: 30, top: 0, left: 20 + i * 150, right: 20 + (i + 1) * 150, bottom: 30 });
+    });
+    // Handle 1 sits at the right border of column 2 (local x = 400 -> viewport x = 20 + 300 = 320).
+    handles[1].getBoundingClientRect = () => ({ width: 6, height: 30, top: 0, left: 317, right: 323, bottom: 30 });
+
+    const pointer = (type, clientX) => new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX });
+    handles[1].dispatchEvent(pointer('pointerdown', 320));
+    // Guide must land at local x = 399px (400 - 1), NOT 299px (double-zoomed).
+    expect(guide.style.left).toBe('399px');
+    expect(frame.classList.contains('is-table-resizing')).toBe(false);
+
+    // Dragging +75 viewport px at 75% zoom adds +100 local px to col 2 without shrinking cols 1 or 3.
+    window.dispatchEvent(pointer('pointermove', 395));
+    window.dispatchEvent(pointer('pointerup', 395));
+    const cols = [...frame.querySelectorAll('colgroup.preview-table-cols > col')];
+    expect(cols.map((c) => c.style.width)).toEqual(['200px', '300px', '200px']);
+    expect(frame.querySelector('table').style.width).toBe('700px');
+    expect(frame.style.width).toBe('702px');
+  });
+
+  it('auto-fits a wide table to the preview panel via the top-left icon, persists across refresh, and toggles off cleanly', () => {
+    const editor = render({
+      body: '| Col1 | Col2 | Description | Buy | Sell | Hold | AI |\n| --- | --- | --- | --- | --- | --- | --- |\n| E1 | On | Long text | 09:40 | 15:40 | 3d | Yes |',
+    });
+    const preview = document.querySelector('.preview');
+    preview.style.paddingLeft = '28px';
+    Object.defineProperty(preview, 'clientWidth', { configurable: true, value: 820 });
+
+    const frame = document.querySelector('.preview-body .preview-table-frame');
+    const fitBtn = frame.querySelector('.preview-table-fit');
+    expect(fitBtn).toBeTruthy();
+    expect(fitBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Mock natural single-line column widths totaling 1590px (col 3 is 680px -> capped to 320px -> sum 1230px).
+    const mockWidths = [120, 95, 680, 165, 165, 105, 260];
+    const applyMockRects = (root) => {
+      [...root.querySelectorAll('thead th')].forEach((th, i) => {
+        th.getBoundingClientRect = () => ({ width: mockWidths[i], height: 32, top: 0, left: 0, right: mockWidths[i], bottom: 32 });
+      });
+    };
+    applyMockRects(frame);
+
+    fitBtn.click();
+    expect(fitBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(frame.classList.contains('is-auto-fit')).toBe(true);
+    // Reclaims 18px of the 28px left padding and expands to 820 - 20 = 800px.
+    expect(frame.style.marginLeft).toBe('-18px');
+    expect(frame.style.width).toBe('800px');
+
+    const table = frame.querySelector('table');
+    const cols = [...table.querySelectorAll('colgroup.preview-table-cols > col')];
+    // Wide prose column capped at 320px; sum = 1230px; zoom fits 798 / 1230 = 0.648 cleanly.
+    expect(cols.map((c) => c.style.width)).toEqual(['120px', '95px', '320px', '165px', '165px', '105px', '260px']);
+    expect(table.style.width).toBe('1230px');
+    expect(Number(table.style.zoom)).toBeCloseTo(0.648, 3);
+    expect(1230 * Number(table.style.zoom)).toBeLessThanOrEqual(798);
+
+    // Persists across live refresh.
+    editor.refresh();
+    const afterFrame = document.querySelector('.preview-body .preview-table-frame');
+    expect(afterFrame.classList.contains('is-auto-fit')).toBe(true);
+    expect(afterFrame.querySelector('.preview-table-fit').getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking again toggles Auto-fit off and restores defaults.
+    afterFrame.querySelector('.preview-table-fit').click();
+    expect(afterFrame.classList.contains('is-auto-fit')).toBe(false);
+    expect(afterFrame.style.width).toBe('');
+    expect(afterFrame.style.marginLeft).toBe('');
+    expect(afterFrame.querySelector('table').style.zoom).toBe('');
+    expect(afterFrame.querySelector('colgroup.preview-table-cols')).toBeNull();
+  });
+
+  it('shows a floating header peek on left-click hold inside a scrolled long table and cancels on drag-selection', () => {
+    vi.useFakeTimers();
+    try {
+      render({
+        body: '| Engine | Status | Trigger |\n| --- | --- | --- |\n| E1 | On | Gap |\n| E2 | Off | Rebalance |',
+      });
+      const preview = document.querySelector('.preview');
+      const frame = document.querySelector('.preview-body .preview-table-frame');
+      const scroll = frame.querySelector('.preview-table-scroll');
+      const table = frame.querySelector('table');
+      const thead = table.querySelector('thead');
+      const cell = table.querySelectorAll('tbody tr')[1].querySelectorAll('td')[1]; // "Off" (col 1)
+
+      preview.getBoundingClientRect = () => ({ left: 10, right: 710, top: 50, bottom: 550, width: 700, height: 500 });
+      scroll.getBoundingClientRect = () => ({ left: 38, right: 682, top: -120, bottom: 520, width: 644, height: 640 });
+      table.getBoundingClientRect = () => ({ left: 38, right: 682, top: -120, bottom: 520, width: 644, height: 640 });
+      [...thead.querySelectorAll('th')].forEach((th, i) => {
+        th.getBoundingClientRect = () => ({ left: 38 + i * 200, right: 238 + i * 200, top: -120, bottom: -80, width: 200, height: 40 });
+      });
+
+      const pointer = (type, x, y = 300) => new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+
+      // 1) When thead is visible, left-click hold does nothing.
+      thead.getBoundingClientRect = () => ({ left: 38, right: 682, top: 60, bottom: 100, width: 644, height: 40 });
+      cell.dispatchEvent(pointer('pointerdown', 260, 300));
+      vi.advanceTimersByTime(250);
+      expect(document.querySelector('.preview-table-header-peek')).toBeNull();
+      window.dispatchEvent(pointer('pointerup', 260, 300));
+
+      // 2) When thead has scrolled off the top, dragging > 6px cancels the peek (preserves text selection).
+      thead.getBoundingClientRect = () => ({ left: 38, right: 682, top: -120, bottom: -80, width: 644, height: 40 });
+      cell.dispatchEvent(pointer('pointerdown', 260, 300));
+      window.dispatchEvent(pointer('pointermove', 280, 300));
+      vi.advanceTimersByTime(250);
+      expect(document.querySelector('.preview-table-header-peek')).toBeNull();
+      window.dispatchEvent(pointer('pointerup', 280, 300));
+
+      // 3) Holding stationary for >= 180ms displays the floating header with matching column highlighted.
+      cell.dispatchEvent(pointer('pointerdown', 260, 300));
+      vi.advanceTimersByTime(190);
+      const peek = document.querySelector('.preview-table-header-peek');
+      expect(peek).toBeTruthy();
+      expect(peek.classList.contains('is-visible')).toBe(true);
+      expect(peek.style.left).toBe('38px');
+      expect(peek.style.top).toBe('54px');
+      const peekHeaders = [...peek.querySelectorAll('th')];
+      expect(peekHeaders.map((h) => h.textContent)).toEqual(['Engine', 'Status', 'Trigger']);
+      expect(peekHeaders[1].classList.contains('is-peek-active')).toBe(true);
+      expect(peek.querySelector('.preview-col-resize')).toBeNull();
+
+      // Releasing mouse removes the floating header cleanly.
+      window.dispatchEvent(pointer('pointerup', 260, 300));
+      expect(document.querySelector('.preview-table-header-peek')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

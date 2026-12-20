@@ -67,4 +67,16 @@ describe('tables in the rendered preview', () => {
   it('caps an image inside a cell so one sketch cannot set the column width', () => {
     expect(css).toMatch(/\.preview td img\s*\{[^}]*max-height:/);
   });
+
+  it('wraps preview tables as display:table with right-edge padding and drag resize handles', () => {
+    expect(css).toMatch(/\.preview table\s*\{[^}]*display:\s*table/);
+    expect(css).toMatch(/\.preview-table-scroll\s*\{[^}]*overflow-x:\s*auto/);
+    expect(css).toMatch(/\.preview-table-scroll\s*\{[^}]*padding:\s*0 2px 1px 0/);
+    expect(css).toMatch(/\.preview-table-resize\s*\{[^}]*cursor:\s*col-resize/);
+    expect(css).toMatch(/\.preview-col-resize\s*\{[^}]*cursor:\s*col-resize/);
+    expect(css).toMatch(/\.preview-col-guide\s*\{[^}]*top:\s*0;[^}]*bottom:\s*1px/);
+    expect(css).toMatch(/\.preview-table-fit\s*\{[^}]*left:\s*0/);
+    expect(css).toMatch(/\.preview-table-header-peek\s*\{[^}]*position:\s*fixed/);
+    expect(css).not.toMatch(/\.preview-table-frame:hover\s+\.preview-table-resize::after/);
+  });
 });
